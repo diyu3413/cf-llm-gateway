@@ -39,7 +39,24 @@ export function preflight() {
 export async function readJsonBody(request, limitBytes = 8 * 1024 * 1024) {
   const len = Number(request.headers.get('content-length') || 0);
   if (len > limitBytes) throw new Error('请求体过大');
-  const raw = await request.text();
+  const reader = request.body && request.body.getReader();
+  if (!reader) return {};
+  const dec = new TextDecoder();
+  let raw = '';
+  let bytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > limitBytes) {
+        reader.cancel().catch(() => {});
+        throw new Error('请求体过大');
+      }
+      raw += dec.decode(value, { stream: true });
+    }
+    raw += dec.decode();
+  } finally { reader.releaseLock(); }
   if (!raw) return {};
   try {
     return JSON.parse(raw);

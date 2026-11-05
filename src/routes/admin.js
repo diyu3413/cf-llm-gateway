@@ -235,7 +235,7 @@ async function saveProvider(env, config, body) {
     config.providers.push(provider);
   }
   await saveConfig(env, config);
-  return jsonResponse({ ok: true, provider: redactProvider(provider) });
+  return jsonResponse({ ok: true, provider: redactProvider(provider), warning: visionSettingError(config) });
 }
 
 async function deleteProvider(env, config, body) {
@@ -244,6 +244,7 @@ async function deleteProvider(env, config, body) {
   const removed = config.models.filter((m) => m.providerId === id).map((m) => m.id);
   config.models = config.models.filter((m) => m.providerId !== id);
   if (removed.includes(config.defaultModel)) config.defaultModel = config.models[0] ? config.models[0].id : '';
+  if (removed.includes(config.settings.visionModelId)) config.settings.visionModelId = '';
   await saveConfig(env, config);
   return jsonResponse({ ok: true, removedModels: removed.length });
 }
@@ -367,11 +368,12 @@ async function saveModel(env, config, body) {
   };
   config.models = config.models.map((m) => (m.id === next.id ? next : m));
   await saveConfig(env, config);
-  return jsonResponse({ ok: true, model: next });
+  return jsonResponse({ ok: true, model: next, warning: visionSettingError(config) });
 }
 
 async function deleteModel(env, config, body) {
   config.models = config.models.filter((m) => m.id !== body.id);
+  if (config.settings.visionModelId === body.id) config.settings.visionModelId = '';
   if (config.defaultModel === body.id) {
     const firstChat = config.models.find((m) => m.kind !== 'embedding' && m.enabled !== false);
     config.defaultModel = firstChat ? firstChat.id : '';
@@ -446,10 +448,36 @@ async function testModel(env, config, body) {
 
 // ---------- 设置 ----------
 
+// 与请求时校验保持一致；存储的能力标注是权威值，不按模型名称猜测。
+function visionSettingError(config, id = config.settings.visionModelId) {
+  if (id === '') return '';
+  if (typeof id !== 'string') return '视觉模型选择必须是模型内部 ID 字符串，或空字符串（Disabled）。';
+  const model = config.models.find((m) => m.id === id);
+  if (!model) return '视觉模型选择无效：模型不存在，请重新选择或设为 Disabled。';
+  if (model.enabled === false) return '视觉模型选择无效：模型已停用，请重新启用或设为 Disabled。';
+  if (model.kind !== 'chat') return '视觉模型选择无效：必须选择 chat 类型的图片理解模型，不是图片生成模型。';
+  if (!model.caps || model.caps.vision !== true) return '视觉模型选择无效：模型未标注视觉能力，请在模型编辑中确认视觉能力或设为 Disabled。';
+  if (typeof model.model !== 'string' || !model.model.trim()) return '视觉模型选择无效：模型缺少上游 ID。';
+  const provider = config.providers.find((p) => p.id === model.providerId);
+  if (!provider) return '视觉模型选择无效：提供商不存在，请重新选择或设为 Disabled。';
+  if (provider.enabled === false) return '视觉模型选择无效：提供商已停用，请重新启用或设为 Disabled。';
+  try {
+    const url = new URL(provider.baseUrl);
+    if (!['http:', 'https:'].includes(url.protocol)) throw new Error('unsupported URL');
+  } catch {
+    return '视觉模型选择无效：提供商缺少有效的 HTTP(S) Base URL。';
+  }
+  return '';
+}
+
 async function saveSettings(env, config, body) {
   const s = body.settings || {};
+  const visionModelId = Object.prototype.hasOwnProperty.call(s, 'visionModelId') ? s.visionModelId : config.settings.visionModelId;
+  const error = visionSettingError(config, visionModelId);
+  if (error) return apiError(400, error, 'invalid_request_error', 'invalid_vision_model');
   config.settings = {
     ...config.settings,
+    visionModelId,
     strictModelRouting: Boolean(s.strictModelRouting),
     rewriteModelName: s.rewriteModelName !== false,
     exposeProviderInList: s.exposeProviderInList !== false,
@@ -528,6 +556,8 @@ async function importConfig(env, body) {
     defaultModel: incoming.defaultModel || '',
     settings: { ...DEFAULT_SETTINGS, ...(incoming.settings || {}) },
   };
+  const error = visionSettingError(config);
+  if (error) return apiError(400, error, 'invalid_request_error', 'invalid_vision_model');
   await saveConfig(env, config);
   return jsonResponse({ ok: true, providers: config.providers.length, models: config.models.length });
 }

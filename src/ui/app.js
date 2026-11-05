@@ -399,6 +399,10 @@ export function uiApp() {
     if (!S.kvBound) out += '<div class="banner"><b>没有检测到 KV 绑定。</b> 现在改的任何配置都不会保存，重新部署就没了。请到 Worker/Pages 设置里新建 KV 命名空间绑定，变量名填 <span class="mono">KV</span>。</div>';
     if (S.config && !S.config.models.length) out += '<div class="banner info">还没有模型。先去「提供商」加一个上游，搜索模型后加入调用链。</div>';
     else if (S.keys && !S.keys.length) out += '<div class="banner info">还没有网关密钥。到「密钥」页创建一个，才能从外部调用。</div>';
+    if (S.config && TAB !== 'settings') {
+      var visionError = visionSelectionError(S.config.settings.visionModelId);
+      if (visionError) out += '<div class="banner" role="status">视觉模型选择无效：' + esc(visionError) + ' 请到「设置」重新选择或设为 Disabled。</div>';
+    }
     return out;
   }
 
@@ -557,8 +561,8 @@ export function uiApp() {
         authHeaderPrefix: $('#pHeadPrefix', dlg).value.trim(),
         enabled: $('#pEnabled', dlg).checked,
       };
-      await api('providers/save', { provider: payload });
-      await ctx.finish('已保存');
+      var result = await api('providers/save', { provider: payload });
+      await ctx.finish(result.warning ? '已保存。' + result.warning : '已保存');
     });
   }
 
@@ -748,7 +752,7 @@ export function uiApp() {
     dlg.setAction(async function (ctx) {
       var caps = {};
       dlg.querySelectorAll('[data-cap]').forEach(function (cb) { caps[cb.dataset.cap] = cb.checked; });
-      await api('models/save', {
+      var result = await api('models/save', {
         model: {
           id: m.id,
           alias: $('#mAlias', dlg).value.trim(),
@@ -759,7 +763,7 @@ export function uiApp() {
           dropParams: ($('#mDrop', dlg).value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean),
         },
       });
-      await ctx.finish('已保存');
+      await ctx.finish(result.warning ? '已保存。' + result.warning : '已保存');
     });
   }
 
@@ -919,6 +923,55 @@ export function uiApp() {
 
   // ---------- 设置 ----------
 
+  // Stored caps.vision is authoritative; never guess a capability from a name.
+  function visionSelectionError(id) {
+    if (id === '' || id === undefined) return '';
+    if (typeof id !== 'string') return '模型内部 ID 必须是字符串。';
+    var m = S.config.models.filter(function (model) { return model.id === id; })[0];
+    if (!m) return '模型不存在（保留原 ID：' + id + '）。';
+    if (m.enabled === false) return '模型已停用。';
+    if (m.kind !== 'chat') return '模型不是 chat 类型，图片生成模型不能用于图片理解。';
+    if (!m.caps || m.caps.vision !== true) return '模型未标注视觉能力；请先在模型编辑中确认「视觉 / 图片」。';
+    if (typeof m.model !== 'string' || !m.model.trim()) return '模型缺少上游 ID。';
+    var p = S.config.providers.filter(function (provider) { return provider.id === m.providerId; })[0];
+    if (!p) return '提供商已删除。';
+    if (p.enabled === false) return '提供商已停用。';
+    try {
+      var url = new URL(p.baseUrl);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('unsupported URL');
+    } catch (e) { return '提供商缺少有效的 HTTP(S) Base URL。'; }
+    return '';
+  }
+
+  function visionPicker() {
+    var id = S.config.settings.visionModelId === undefined ? '' : S.config.settings.visionModelId;
+    var current = S.config.models.filter(function (m) { return m.id === id; })[0];
+    var options = '<option value=""' + (id === '' ? ' selected' : '') + '>Disabled（关闭）</option>';
+    S.config.models.forEach(function (m) {
+      var p = S.config.providers.filter(function (provider) { return provider.id === m.providerId; })[0];
+      // List enabled chat/provider pairs, plus any stored selection so it never silently disappears.
+      if (m.id !== id) {
+        if (m.kind !== 'chat' || m.enabled === false || !p || p.enabled === false) return;
+        try {
+          var base = new URL(p.baseUrl);
+          if (base.protocol !== 'http:' && base.protocol !== 'https:') return;
+        } catch (e) { return; }
+      }
+      var error = visionSelectionError(m.id);
+      var caps = [m.caps && m.caps.vision === true ? '视觉' : '无视觉'];
+      [['audio', '音频'], ['video', '视频'], ['tools', '工具'], ['reasoning', '推理']].forEach(function (c) {
+        if (m.caps && m.caps[c[0]] === true) caps.push(c[1]);
+      });
+      options += '<option value="' + esc(m.id) + '"' + (m.id === id ? ' selected' : '') + (error ? ' disabled' : '') + '>' +
+        esc((m.alias || m.model || m.id) + ' · ' + (p ? p.name : '提供商已删除') + ' · ' + (m.kind || '未知类型') + ' · ' + caps.join(' / ') + (error ? ' · 不可用：' + error : '')) + '</option>';
+    });
+    if (id !== '' && !current) options += '<option value="' + esc(String(id)) + '" selected disabled>' + esc('失效选择 · ' + id) + '</option>';
+    return '<div class="field" style="margin-top:16px"><label for="set-visionModelId">视觉模型选择</label>' +
+      '<select id="set-visionModelId" data-set="visionModelId" aria-describedby="hint-visionModelId status-visionModelId">' + options + '</select>' +
+      '<div class="hint" id="hint-visionModelId">仅用于外部 OpenAI / Anthropic 图片聊天：实际主模型不支持视觉时，先由所选视觉模型描述图片 / OCR，再交给主模型。原生视觉主模型直接接收图片；不影响内嵌 Agent。每个请求最多一次辅助视觉调用；辅助调用失败会跳过纯文本候选，仍可尝试原生视觉模型。图片 URL 直接转发给视觉提供商，网关不下载图片。辅助调用会增加延迟和额外 token 费用，并把图片（URL / 内容）及相关上下文发送给所选提供商，请先确认隐私和数据共享政策。最多 8 张图片，每张内嵌图片最多 4 MiB；整个 JSON 请求最多 8 MiB，视觉输出也有大小限制。</div>' +
+      '<div id="status-visionModelId" role="status" aria-live="polite" aria-atomic="true"></div></div>';
+  }
+
   function viewSettings(pane) {
     var s = S.config.settings;
     var dg = S.disguise || {};
@@ -935,6 +988,7 @@ export function uiApp() {
       '</div>' +
       '<div class="card"><h3 class="title-m">请求改写</h3>' +
       sw('mapDeveloperRole', 'developer 角色映射成 system', '新版 OpenAI SDK 会把 system 发成 developer，除 OpenAI 外几乎没有兼容接口认它（MiniMax 直接 400）。', s.mapDeveloperRole) +
+      visionPicker() +
       '</div>' +
       '<div class="card"><h3 class="title-m">接口</h3>' +
       sw('allowAnonymousModels', '/v1/models 允许匿名访问', '有些客户端会在填 key 之前先拉一次模型列表。除非遇到问题，否则保持关闭。', s.allowAnonymousModels) +
@@ -959,12 +1013,36 @@ export function uiApp() {
       '<p class="body-m muted">导出内容包含上游 API Key 明文，请当密码文件保管。</p>' +
       '<div class="row"><button class="btn tonal" id="expBtn">导出配置</button><button class="btn outlined" id="impBtn">导入配置</button></div></div>';
 
+    var visionSelect = $('#set-visionModelId', pane);
+    function showVisionState() {
+      var error = visionSelectionError(visionSelect.value);
+      var status = $('#status-visionModelId', pane);
+      visionSelect.setAttribute('aria-invalid', String(Boolean(error)));
+      status.className = error ? 'banner' : 'hint';
+      if (error) status.textContent = '视觉模型选择无效：' + error + ' 请重新选择或设为 Disabled 后保存；不会自动换成其他模型。';
+      else if (!visionSelect.value) status.textContent = 'Disabled：不进行辅助视觉调用。';
+      else {
+        var model = S.config.models.filter(function (m) { return m.id === visionSelect.value; })[0];
+        var provider = S.config.providers.filter(function (p) { return p.id === model.providerId; })[0];
+        status.textContent = '图片及相关上下文将发送给「' + provider.name + '」的「' + (model.alias || model.model) + '」；辅助调用会增加延迟和费用。';
+      }
+      return error;
+    }
+    visionSelect.onchange = showVisionState;
+    showVisionState();
+
     $('#saveSet').onclick = function () { return runAction(this, async function (ctx) {
+      if (showVisionState()) { visionSelect.focus(); return; }
       var payload = {};
       pane.querySelectorAll('[data-set]').forEach(function (el) {
-        payload[el.dataset.set] = el.type === 'checkbox' ? el.checked : Number(el.value);
+        payload[el.dataset.set] = el.type === 'checkbox' ? el.checked : el.tagName === 'INPUT' && el.type === 'number' ? Number(el.value) : el.value;
       });
-      await api('settings/save', { settings: payload }); await ctx.refresh(); ctx.toast('设置已保存');
+      try { await api('settings/save', { settings: payload }); }
+      catch (e) {
+        if (ctx.current()) { showVisionState(); $('#status-visionModelId', pane).className = 'banner'; $('#status-visionModelId', pane).textContent = e.message; }
+        throw e;
+      }
+      await ctx.refresh(); ctx.toast('设置已保存');
     }); };
     $('#expBtn').onclick = function () { return runAction(this, async function (ctx) {
       var r = await api('export');

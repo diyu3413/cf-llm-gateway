@@ -51,13 +51,15 @@ new_sqlite_classes = ["AgentSession"]
 enabled = true
 
 # 免费版每次调用最多 50 个外部子请求。网关调用链已被「单次最多尝试模型数」
-# 兜住（默认 6），agent 的模型调用走进程内 runChain 不占子请求。
+# 兜住（默认 6），外部聊天图片预处理最多额外 1 次视觉子请求。
+# agent 的模型调用走进程内 runChain，不额外访问网关端点、也不启用视觉委派。
 # [vars] 段保持注释：变量（admin_password、url 等）一律在 dashboard 项目设置里配，
 # 写在这里会每次部署覆盖 dashboard 的值。
 # [vars]
 # url = "www.bing.com"
 
 [limits]
-# 合并版最坏情况：网关链路 6 + agent 单轮工具循环（默认 12 次模型调用 + 少量上游重试）
+# 合并版最坏情况：网关默认链路 6 + 外部图片视觉辅助 1（最多一次）
+# + agent 单轮工具循环（默认 12 次模型调用 + 少量上游重试）。
 # 留出余量；免费版上限 50。
 subrequests = 40

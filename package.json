@@ -7,7 +7,7 @@
   "private": false,
   "scripts": {
     "build": "node build.mjs",
-    "test": "node build.mjs && node test/smoke.mjs && node test/anthropic.mjs && node test/ui.mjs && node test/agent-embed.mjs",
+    "test": "node build.mjs && node test/smoke.mjs && node test/anthropic.mjs && node test/ui.mjs && node test/agent-embed.mjs && node test/vision-settings.mjs && node test/vision.mjs",
     "sync-agent": "node scripts/sync-agent.mjs",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"

@@ -23,6 +23,7 @@ const ORDER = [
   'src/lib/auth.js',
   'src/lib/discovery.js',
   'src/lib/chain.js',
+  'src/lib/vision.js',
   'src/lib/proxy.js',
   'src/ui/tokens.js',
   'src/ui/css.js',

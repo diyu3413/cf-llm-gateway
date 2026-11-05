@@ -99,6 +99,7 @@ export async function handleOpenAI(request, env, ctx, url) {
     path,
     body,
     embedding: isEmbedding,
+    allowVisionDelegation: isChat,
     requestId: 'gw_' + randomToken(16),
     auth: { id: auth.key.id, name: auth.key.name },
   });

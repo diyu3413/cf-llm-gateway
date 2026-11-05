@@ -4,6 +4,7 @@ import { joinUrl, buildAuthHeaders } from './presets.js';
 import { buildCandidates, providerOf, markFailure, clearFailure, getCooldown } from './chain.js';
 import { jsonResponse, apiError, CORS_HEADERS } from './http.js';
 import { recordUsage, meterBody, estimateTokens, estimateFromCounts } from './usage.js';
+import { hasVisionCapability, extractVisionImages, delegateVision } from './vision.js';
 
 // 内存级统计，仅用于面板展示，不写 KV。
 export const runtimeStats = {
@@ -266,15 +267,25 @@ function streamErrorIn(head) {
   return '';
 }
 
-async function forwardOnce({ provider, model, path, body, headerTimeoutMs, settings }) {
+async function forwardOnce({ provider, model, path, body, headerTimeoutMs, settings, signal, pinnedVision = false, preserveVisionMessages = false }) {
   const url = joinUrl(provider.baseUrl, path);
   const controller = new AbortController();
+  const abort = () => controller.abort();
+  if (signal) {
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  }
+  const release = () => { if (signal) signal.removeEventListener('abort', abort); };
   let settled = false;
   const timer = setTimeout(() => {
     if (!settled) controller.abort();
   }, headerTimeoutMs);
 
   try {
+    const outgoing = pinnedVision ? { ...body, model: model.model } : applyModelOverrides(body, model, settings);
+    if (preserveVisionMessages) {
+      outgoing.messages = settings && settings.mapDeveloperRole !== false ? mapDeveloperRole(body.messages) : body.messages;
+    }
     const res = await fetch(url, {
       method: 'POST',
       headers: {
@@ -282,16 +293,18 @@ async function forwardOnce({ provider, model, path, body, headerTimeoutMs, setti
         Accept: body.stream ? 'text/event-stream' : 'application/json',
         ...buildAuthHeaders(provider),
       },
-      body: JSON.stringify(applyModelOverrides(body, model, settings)),
+      // 辅助视觉请求固定使用独立 body，模型覆盖不能删除图片或改成流式/工具调用。
+      body: JSON.stringify(outgoing),
       signal: controller.signal,
     });
     // 收到响应头就解除超时，否则流式回答会被中途掐断。
     settled = true;
     clearTimeout(timer);
-    return { res };
+    return { res, release };
   } catch (err) {
     settled = true;
     clearTimeout(timer);
+    release();
     const aborted = err && (err.name === 'AbortError' || err.name === 'TimeoutError');
     return {
       error: aborted ? '等待响应头超时（' + headerTimeoutMs + 'ms）' : String((err && err.message) || err),
@@ -303,7 +316,7 @@ async function forwardOnce({ provider, model, path, body, headerTimeoutMs, setti
  * 按链路顺序尝试，命中即返回上游的原始 Response，绝不回头再试。
  * OpenAI 路由和 Anthropic 桥接层共用这一段。
  */
-export async function runChain({ env, config, body, path, embedding = false }) {
+export async function runChain({ env, config, body, path, embedding = false, allowVisionDelegation = false, auth = null }) {
   const { list, matched, unknownModel } = buildCandidates(config, body.model, { embedding });
   const settings = config.settings;
   runtimeStats.requests += 1;
@@ -314,6 +327,14 @@ export async function runChain({ env, config, body, path, embedding = false }) {
   }
 
   const attempts = [];
+  const visionAttempts = [];
+  const imageRequest = allowVisionDelegation && Array.isArray(body.messages) && body.messages.some((m) =>
+    m && Array.isArray(m.content) && m.content.some((p) => p && p.type === 'image_url'));
+  const visionModelId = settings.visionModelId;
+  const delegationEnabled = allowVisionDelegation && !embedding && path === 'chat/completions' && visionModelId !== '' && visionModelId !== undefined;
+  const extraction = delegationEnabled ? extractVisionImages(body) : { images: [], error: '' };
+  let derivedBody;
+  let preprocessingError = '';
 
   for (const model of list) {
     const provider = providerOf(config, model);
@@ -324,28 +345,56 @@ export async function runChain({ env, config, body, path, embedding = false }) {
 
     const cd = getCooldown(model.id);
     const started = Date.now();
+    let candidateBody = body;
+    if (extraction.images.length && model.kind && model.kind !== 'chat') {
+      attempts.push({ model: model.alias, provider: provider.name, status: 0,
+        phase: 'vision_preprocessing', error: '图片理解需要聊天模型（不是图像生成或嵌入模型）', ms: Date.now() - started });
+      continue;
+    }
+    if (extraction.images.length && !hasVisionCapability(model)) {
+      if (!derivedBody && !preprocessingError) {
+        try {
+          derivedBody = await delegateVision({ config, body, extraction, forward: forwardOnce,
+            account: (call) => accountCall({ ...call, config, auth }), attempts: visionAttempts });
+        } catch (err) { preprocessingError = String(err.message || '视觉预处理失败'); }
+      }
+      if (preprocessingError) {
+        // 这是输入预处理失败，不代表主模型故障，不使它进入提供商冷却。
+        note(model.id, false);
+        attempts.push({ model: model.alias, provider: provider.name, status: 0,
+          phase: 'vision_preprocessing', error: preprocessingError, ms: Date.now() - started });
+        continue;
+      }
+      candidateBody = derivedBody;
+    }
     const { res, error } = await forwardOnce({
       provider,
       model,
       path,
-      body,
+      body: candidateBody,
+      preserveVisionMessages: candidateBody !== body,
       headerTimeoutMs: Math.max(3000, Number(settings.headerTimeoutMs) || 25000),
       settings,
     });
 
     if (error) {
-      markFailure(model.id, settings.cooldownSeconds, 0, error);
+      const safeError = imageRequest ? '图片请求网络失败或响应头超时' : error;
+      markFailure(model.id, settings.cooldownSeconds, 0, safeError);
       note(model.id, false);
-      attempts.push({ model: model.alias, provider: provider.name, status: 0, error, ms: Date.now() - started });
+      attempts.push({ model: model.alias, provider: provider.name, status: 0, error: safeError, ms: Date.now() - started });
       continue;
     }
 
     if (!res.ok) {
       let detail = '';
-      try {
-        detail = (await res.text()).slice(0, 400);
-      } catch {
-        detail = '';
+      if (imageRequest) {
+        // 图片/OCR 可能被上游错误体回显；不要写入冷却、统计或返回诊断。
+        res.body?.cancel().catch(() => {});
+        detail = '上游 HTTP ' + res.status + '（图片请求错误体已省略）';
+      } else {
+        try {
+          detail = (await res.text()).slice(0, 400);
+        } catch { detail = ''; }
       }
       markFailure(model.id, settings.cooldownSeconds, res.status, detail);
       note(model.id, false);
@@ -365,11 +414,13 @@ export async function runChain({ env, config, body, path, embedding = false }) {
       const peeked = await peekStream(res, budget);
       const streamErr = streamErrorIn(peeked.head);
       if (streamErr) {
-        markFailure(model.id, settings.cooldownSeconds, res.status, streamErr);
+        const safeStreamError = imageRequest ? '图片请求流内错误（详情已省略）' : streamErr;
+        peeked.body.cancel().catch(() => {});
+        markFailure(model.id, settings.cooldownSeconds, res.status, safeStreamError);
         note(model.id, false);
         attempts.push({
           model: model.alias, provider: provider.name, status: res.status,
-          error: '流内错误：' + streamErr, ms: Date.now() - started,
+          error: '流内错误：' + safeStreamError, ms: Date.now() - started,
         });
         continue;
       }
@@ -377,7 +428,7 @@ export async function runChain({ env, config, body, path, embedding = false }) {
       note(model.id, true);
       runtimeStats.success += 1;
       return {
-        ok: true, res, body: peeked.body, model, provider, attempts, matched, recovered: Boolean(cd),
+        ok: true, res, body: peeked.body, model, provider, attempts, visionAttempts, matched, recovered: Boolean(cd),
       };
     }
 
@@ -385,12 +436,12 @@ export async function runChain({ env, config, body, path, embedding = false }) {
     clearFailure(model.id);
     note(model.id, true);
     runtimeStats.success += 1;
-    return { ok: true, res, body: res.body, model, provider, attempts, matched, recovered: Boolean(cd) };
+    return { ok: true, res, body: res.body, model, provider, attempts, visionAttempts, matched, recovered: Boolean(cd) };
   }
 
   // 全链路阵亡。
   runtimeStats.failed += 1;
-  return { ok: false, reason: 'all_failed', attempts, unknownModel, asked: body.model };
+  return { ok: false, reason: 'all_failed', attempts, visionAttempts, unknownModel, asked: body.model };
 }
 
 export function chainFailureResponse(result) {
@@ -405,13 +456,16 @@ export function chainFailureResponse(result) {
   const hint = result.unknownModel
     ? '客户端请求的模型「' + result.asked + '」不在网关列表中，已按默认顺序尝试全部模型。'
     : '';
-  return apiError(
+  const response = apiError(
     403,
     '所有已配置的模型都调用失败。' + hint + ' 详见 details。',
     'all_upstreams_failed',
     'all_failed',
     result.attempts
   );
+  response.headers.set('X-Gateway-Attempts', String(result.attempts.length));
+  response.headers.set('X-Gateway-Vision-Attempts', String((result.visionAttempts || []).length));
+  return response;
 }
 
 export function gatewayHeaders(result, requestId) {
@@ -420,14 +474,15 @@ export function gatewayHeaders(result, requestId) {
   headers.set('X-Gateway-Upstream-Model', result.model.model);
   headers.set('X-Gateway-Provider', result.provider.name);
   headers.set('X-Gateway-Attempts', String(result.attempts.length + 1));
+  headers.set('X-Gateway-Vision-Attempts', String((result.visionAttempts || []).length));
   if (result.recovered) headers.set('X-Gateway-Recovered', '1');
   if (requestId) headers.set('X-Gateway-Request-Id', requestId);
   return headers;
 }
 
 /** OpenAI 协议入口：命中后按需回写 model 字段再原样吐出去。 */
-export async function proxyOpenAI({ env, config, path, body, requestId, embedding = false, auth = null }) {
-  const result = await runChain({ env, config, body, path, embedding });
+export async function proxyOpenAI({ env, config, path, body, requestId, embedding = false, auth = null, allowVisionDelegation = false }) {
+  const result = await runChain({ env, config, body, path, embedding, allowVisionDelegation, auth });
   const endpoint = embedding ? 'embeddings' : path === 'completions' ? 'completions' : 'chat';
 
   if (!result.ok) {

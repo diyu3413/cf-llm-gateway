@@ -105,7 +105,7 @@ export function buildCandidates(config, requestedModel, opts = {}) {
   const cold = ordered.filter((m) => isCoolingDown(m.id));
   const list = hot.concat(cold);
 
-  const max = Math.max(1, Number(config.settings.maxAttempts) || 6);
+  const max = Math.min(20, Math.max(1, Math.floor(Number(config.settings.maxAttempts) || 6)));
   return { list: list.slice(0, max), matched, unknownModel, total: ordered.length };
 }
 

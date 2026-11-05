@@ -137,7 +137,8 @@ function makeEl(tag = 'div') {
         stack[stack.length - 1].appendChild(child);
         if (name === 'option') {
           const select = stack[stack.length - 1];
-          if (!select.value || child.attrs.has('selected')) select.value = child.value;
+          if (child.attrs.has('selected') || (!select._hasOption && !child.disabled)) select.value = child.value;
+          select._hasOption = true;
         }
         if (!VOID.has(name.toLowerCase()) && !attrs.endsWith('/')) stack.push(child);
       }
@@ -485,6 +486,72 @@ ok('Disabled icons never retain a pressed transform', css.includes('button.icon:
 ok('Dialog heading removes default block margins', css.includes('.dlgHead h3{flex:1;min-width:0;padding-top:6px;margin:0}'));
 ok('Snackbar has atomic live semantics', htmlSrc.includes('role="status" aria-live="polite" aria-atomic="true"'));
 ok('All modal focus listeners removed after tests', document._events.get('focusin')?.size === 0);
+
+console.log('\n[6] Vision setting eligibility, strings and invalid-state feedback');
+const initialConfig = structuredClone(STATE.config);
+const visualProvider = { id: 'prov_visual', name: 'Visual <Provider>', baseUrl: 'https://visual.example/v1', enabled: true, hasKey: true };
+const visual = { id: 'mdl_visual', alias: 'Visual <Alias>', model: 'gpt-4o', providerId: visualProvider.id, kind: 'chat', enabled: true, caps: { vision: true, tools: true, audio: true } };
+STATE.config.providers.push(visualProvider, { ...visualProvider, id: 'prov_off', enabled: false }, { ...visualProvider, id: 'prov_bad', baseUrl: 'not-a-url' });
+STATE.config.models.push(visual,
+  { ...visual, id: 'mdl_false', caps: { vision: false } },
+  { ...visual, id: 'mdl_unknown', caps: {} },
+  { ...visual, id: 'mdl_off', enabled: false },
+  { ...visual, id: 'mdl_image', kind: 'image' },
+  { ...visual, id: 'mdl_provider_off', providerId: 'prov_off' },
+  { ...visual, id: 'mdl_provider_bad', providerId: 'prov_bad' });
+STATE.config.settings.visionModelId = '';
+await pick('#reloadBtn').click(); goTab('settings');
+let vision = pick('#set-visionModelId');
+const option = (id) => vision.querySelectorAll('option').find((el) => el.value === id);
+ok('Vision picker follows existing field/select patterns near request rewriting', pick('#pane').innerHTML.indexOf('请求改写') < pick('#pane').innerHTML.indexOf('视觉模型选择') && pick('#pane').innerHTML.indexOf('视觉模型选择') < pick('#pane').innerHTML.indexOf('<h3 class="title-m">接口</h3>') && Boolean(pick('label[for="set-visionModelId"]')));
+ok('Vision picker starts Disabled and associates live descriptive feedback', vision.value === '' && option('').textContent.includes('Disabled') && vision.getAttribute('aria-describedby') === 'hint-visionModelId status-visionModelId' && pick('#status-visionModelId').getAttribute('aria-live') === 'polite');
+ok('Eligible visual model option includes provider and capability labels safely', !option(visual.id).disabled && option(visual.id).textContent.includes('Visual <Provider>') && option(visual.id).textContent.includes('视觉 / 音频 / 工具') && pick('#pane').innerHTML.includes('Visual &lt;Alias&gt;'));
+ok('Explicit false and missing capability options are disabled without guessing gpt-4o', option('mdl_false').disabled && option('mdl_unknown').disabled && option('mdl_false').textContent.includes('无视觉'));
+ok('Disabled models/providers and image generation are not eligible options', !option('mdl_off') && !option('mdl_provider_off') && !option('mdl_image'));
+ok('Malformed provider endpoint is excluded from unselected options', !option('mdl_provider_bad'));
+ok('Vision hint explains external scope, native bypass, latency, cost and image/context sharing', ['外部 OpenAI / Anthropic', '原生视觉', '不影响内嵌 Agent', '延迟', '费用', '图片（URL / 内容）', '相关上下文', '提供商'].every((text) => pick('#hint-visionModelId').textContent.includes(text)));
+ok('Vision hint explains one-call budget, URL forwarding, bounded payload and native fallback on failure', ['最多一次', '网关不下载图片', '跳过纯文本候选', '仍可尝试原生视觉模型', '8 张图片', '4 MiB', '8 MiB', '视觉输出也有大小限制'].every((text) => pick('#hint-visionModelId').textContent.includes(text)));
+vision.value = visual.id; vision.onchange();
+ok('Eligible selection shows actual recipient provider without invalid state', vision.getAttribute('aria-invalid') === 'false' && pick('#status-visionModelId').textContent.includes('Visual <Provider>'));
+const stringInput = makeEl('input'); stringInput.setAttribute('type', 'text'); stringInput.setAttribute('data-set', 'testString'); stringInput.value = '0012'; pick('#pane').appendChild(stringInput);
+const numericSelect = makeEl('select'); numericSelect.setAttribute('type', 'number'); numericSelect.setAttribute('data-set', 'testSelect'); numericSelect.value = '007'; pick('#pane').appendChild(numericSelect);
+pick('#set-maxAttempts').value = '9';
+await pick('#saveSet').click(); await settle();
+const settingsBody = calls.filter((c) => c.path === 'settings/save').at(-1).body.settings;
+ok('Settings serialize internal vision ID as string, not NaN/null', settingsBody.visionModelId === visual.id && typeof settingsBody.visionModelId === 'string');
+ok('Settings only convert numeric inputs and preserve text/select strings', settingsBody.maxAttempts === 9 && settingsBody.testString === '0012' && settingsBody.testSelect === '007' && typeof settingsBody.trackUsage === 'boolean');
+vision = pick('#set-visionModelId'); vision.value = ''; vision.onchange(); await pick('#saveSet').click(); await settle();
+ok('Disabled round trip serializes empty string', calls.filter((c) => c.path === 'settings/save').at(-1).body.settings.visionModelId === '');
+
+STATE.config.settings.visionModelId = 'mdl_stale<&'; await pick('#reloadBtn').click(); goTab('settings'); vision = pick('#set-visionModelId');
+ok('Deleted/stale selection remains visible instead of becoming Disabled', vision.value === 'mdl_stale<&' && option('mdl_stale<&').disabled && pick('#pane').innerHTML.includes('mdl_stale&lt;&amp;'));
+ok('Stale ID announces explicit invalid state and remedy', vision.getAttribute('aria-invalid') === 'true' && pick('#status-visionModelId').textContent.includes('模型不存在') && pick('#status-visionModelId').textContent.includes('Disabled'));
+const invalidCount = countCalls('settings/save'); await pick('#saveSet').click();
+ok('Invalid reference blocks settings save and focuses native picker', countCalls('settings/save') === invalidCount && document.activeElement === vision);
+vision.value = ''; vision.onchange(); await pick('#saveSet').click(); await settle();
+ok('User can explicitly clear stale ID instead of an automatic fallback', calls.filter((c) => c.path === 'settings/save').at(-1).body.settings.visionModelId === '');
+
+STATE.config.settings.visionModelId = visual.id;
+for (const [reason, mutate, restore] of [
+  ['模型已停用', () => { visual.enabled = false; }, () => { visual.enabled = true; }],
+  ['未标注视觉能力', () => { visual.caps.vision = false; }, () => { visual.caps.vision = true; }],
+  ['提供商已停用', () => { visualProvider.enabled = false; }, () => { visualProvider.enabled = true; }],
+]) {
+  mutate(); await pick('#reloadBtn').click(); goTab('settings'); vision = pick('#set-visionModelId');
+  ok(reason + ' keeps selected disabled option with explicit inline feedback', vision.value === visual.id && option(visual.id).disabled && vision.getAttribute('aria-invalid') === 'true' && pick('#status-visionModelId').textContent.includes(reason));
+  goTab('models'); ok(reason + ' is also visible after editing outside Settings', pick('#pane').innerHTML.includes('视觉模型选择无效') && pick('#pane').innerHTML.includes(reason));
+  restore();
+}
+await pick('#reloadBtn').click(); goTab('settings'); vision = pick('#set-visionModelId');
+responders.set('settings/save', () => jsonRes({ error: { message: '视觉模型选择无效：服务器检测到提供商已停用。' } }, 400));
+await pick('#saveSet').click(); await settle();
+ok('Server-side invalid-state race displays persistent picker-local feedback', pick('#status-visionModelId').classList.contains('banner') && pick('#status-visionModelId').textContent.includes('服务器检测到'));
+responders.delete('settings/save');
+pick('#impBtn').click(); dlg = dialog(); dlg.querySelector('#impText').value = '{}';
+responders.set('import', () => jsonRes({ error: { message: '视觉模型选择无效：导入的模型没有视觉能力。' } }, 400));
+await dlg.querySelector('#dlgOk').click();
+ok('Invalid imported vision setting stays in accessible import dialog', dialog() === dlg && dlg.querySelector('#dlgStatus').textContent.includes('没有视觉能力') && dlg.querySelector('#dlgStatus').classList.contains('error'));
+dlg.dismiss(); responders.delete('import'); STATE.config = initialConfig;
 
 writeFileSync('/tmp/ui-panes.json', JSON.stringify(seen, null, 2));
 globalThis.setTimeout = nativeSetTimeout;

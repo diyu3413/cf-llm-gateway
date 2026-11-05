@@ -27,6 +27,7 @@ export const DEFAULT_SETTINGS = {
   allowAnonymousModels: false, // /v1/models 是否允许不带 key 访问
   logErrors: true,
   mapDeveloperRole: true, // 把 role:developer 映射成 system，多数兼容接口不认前者
+  visionModelId: '', // 外部图片请求的辅助视觉模型内部 ID；空字符串 = 关闭
   peekStreamErrors: true, // 流式响应先看一眼首块，识破 200 但错误藏在流里的情况
   trackUsage: true, // 按网关密钥记调用次数与 token 数
   usageFlushSeconds: 300, // 用量落 KV 的最小间隔，越大越省写额度

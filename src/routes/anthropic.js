@@ -31,6 +31,15 @@ function flattenSystem(system) {
   return '';
 }
 
+function anthropicImagePart(block) {
+  const src = block.source;
+  if (!src) return null;
+  const url = src.type === 'base64'
+    ? 'data:' + (src.media_type || 'image/png') + ';base64,' + src.data
+    : src.url || '';
+  return url ? { type: 'image_url', image_url: { url } } : null;
+}
+
 function convertContent(content) {
   // 返回 { parts, toolCalls, toolResults }
   if (typeof content === 'string') return { parts: [{ type: 'text', text: content }], toolCalls: [], toolResults: [] };
@@ -42,12 +51,8 @@ function convertContent(content) {
     if (block.type === 'text') {
       parts.push({ type: 'text', text: block.text || '' });
     } else if (block.type === 'image' && block.source) {
-      const src = block.source;
-      const url =
-        src.type === 'base64'
-          ? 'data:' + (src.media_type || 'image/png') + ';base64,' + src.data
-          : src.url || '';
-      if (url) parts.push({ type: 'image_url', image_url: { url } });
+      const image = anthropicImagePart(block);
+      if (image) parts.push(image);
     } else if (block.type === 'tool_use') {
       toolCalls.push({
         id: block.id,
@@ -62,7 +67,14 @@ function convertContent(content) {
           : Array.isArray(c)
             ? c.map((x) => (x && x.type === 'text' ? x.text : '')).filter(Boolean).join('\n')
             : JSON.stringify(c == null ? '' : c);
-      toolResults.push({ role: 'tool', tool_call_id: block.tool_use_id, content: text });
+      const imageParts = Array.isArray(c) ? c.flatMap((x) => {
+        if (x && x.type === 'text') return [{ type: 'text', text: x.text || '' }];
+        const image = x && x.type === 'image' ? anthropicImagePart(x) : null;
+        return image ? [image] : [];
+      }) : [];
+      // 图片不能在工具结果规范化时消失；保留 tool_call_id，之后由视觉预处理替换。
+      toolResults.push({ role: 'tool', tool_call_id: block.tool_use_id,
+        content: imageParts.some((p) => p.type === 'image_url') ? imageParts : text });
     }
   }
   return { parts, toolCalls, toolResults };
@@ -348,14 +360,14 @@ export async function handleAnthropic(request, env, ctx, url) {
   }
   const openaiBody = anthropicToOpenAI(body);
   const acct = { id: auth.key.id, name: auth.key.name };
-  const result = await runChain({ env, config, body: openaiBody, path: 'chat/completions' });
+  const result = await runChain({ env, config, body: openaiBody, path: 'chat/completions', allowVisionDelegation: true, auth: acct });
   if (!result.ok) {
     accountCall({ config, auth: acct, endpoint: 'messages', body: openaiBody, ok: false });
     const failure = chainFailureResponse(result);
     const detail = await failure.json();
     return jsonResponse(
       { type: 'error', error: { type: 'api_error', message: detail.error.message, details: detail.error.details } },
-      { status: failure.status }
+      { status: failure.status, headers: failure.headers }
     );
   }
 

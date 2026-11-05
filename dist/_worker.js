@@ -2120,19 +2120,19 @@ body{
   overflow-wrap:anywhere;
   transition:background-color var(--dur-m) var(--ease-std),color var(--dur-m) var(--ease-std);
 }
-body.nav-open{overflow:hidden}
+body.nav-open,body.dialog-open{overflow:hidden}
 :focus-visible{outline:3px solid var(--md-sys-color-primary);outline-offset:2px;border-radius:var(--md-shape-xs)}
 svg.i{width:22px;height:22px;display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:0 0 auto}
 svg.i.sm{width:18px;height:18px;stroke-width:2}
 
 /* ---------- 动效关键帧 ---------- */
-@keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
-@keyframes dlgIn{from{opacity:0;transform:translateY(28px) scale(.94)}to{opacity:1;transform:none}}
+@keyframes dlgIn{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
 @keyframes spin{to{transform:rotate(360deg)}}
-@keyframes popIn{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:none}}
+@keyframes popIn{from{opacity:0;transform:scale(.98)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){
-  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
+  *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
 
 /* ---------- 排版 M3 type scale ---------- */
@@ -2189,6 +2189,7 @@ svg.i.sm{width:18px;height:18px;stroke-width:2}
   content:"";position:absolute;inset:0;background:currentColor;opacity:0;
   transition:opacity var(--dur-s) var(--ease-std);
 }
+.navitem:focus-visible .pill::after{opacity:var(--md-state-press)}
 .navitem:hover .pill::after{opacity:var(--md-state-hover)}
 .navitem:active .pill::after{opacity:var(--md-state-press)}
 .navitem[aria-selected=true] .pill{background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
@@ -2236,14 +2237,15 @@ button.btn{
   min-height:40px;padding:0 24px;border-radius:var(--md-shape-full);display:inline-flex;align-items:center;justify-content:center;gap:8px;
   background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);
   position:relative;overflow:hidden;
-  transition:box-shadow var(--dur-m) var(--ease-std),transform 90ms var(--ease-std),background-color var(--dur-m) var(--ease-std);
+  transition:box-shadow var(--dur-m) var(--ease-std),transform var(--dur-s) var(--ease-std),background-color var(--dur-m) var(--ease-std);
 }
 button.btn::after,button.icon::after,a.btn::after{
   content:"";position:absolute;inset:0;background:currentColor;opacity:0;pointer-events:none;
   transition:opacity var(--dur-s) var(--ease-std);
 }
-button.btn:hover::after,button.icon:hover::after{opacity:var(--md-state-hover)}
-button.btn:active::after,button.icon:active::after{opacity:var(--md-state-press)}
+button.btn:focus-visible::after,button.icon:focus-visible::after,a.btn:focus-visible::after{opacity:var(--md-state-press)}
+button.btn:not(:disabled):hover::after,button.icon:not(:disabled):hover::after,a.btn:hover::after{opacity:var(--md-state-hover)}
+button.btn:not(:disabled):active::after,button.icon:not(:disabled):active::after,a.btn:active::after{opacity:var(--md-state-press)}
 button.btn:hover{box-shadow:var(--md-elev-1)}
 button.btn:active{transform:scale(.97)}
 button.btn:disabled{opacity:.38;cursor:not-allowed;box-shadow:none;transform:none}
@@ -2263,10 +2265,10 @@ button.icon{
   border:0;background:transparent;color:var(--md-sys-color-on-surface-variant);cursor:pointer;
   width:40px;height:40px;min-width:40px;border-radius:var(--md-shape-full);display:grid;place-items:center;
   position:relative;overflow:hidden;
-  transition:background-color var(--dur-m) var(--ease-std),transform 90ms var(--ease-std),color var(--dur-m) var(--ease-std);
+  transition:background-color var(--dur-m) var(--ease-std),transform var(--dur-s) var(--ease-std),color var(--dur-m) var(--ease-std);
 }
 button.icon:active{transform:scale(.92)}
-button.icon:disabled{opacity:.38;cursor:not-allowed}
+button.icon:disabled{opacity:.38;cursor:not-allowed;transform:none}
 button.icon:disabled::after{opacity:0}
 button.icon.spinning svg{animation:spin 900ms linear infinite;transform-origin:50% 50%}
 
@@ -2342,14 +2344,9 @@ button.icon.spinning svg{animation:spin 900ms linear infinite;transform-origin:5
   animation:fadeUp var(--dur-m) var(--ease-emph-out) both;
   transition:background-color var(--dur-m) var(--ease-std);
 }
-.list>.item:nth-child(1){animation-delay:0ms}
-.list>.item:nth-child(2){animation-delay:35ms}
-.list>.item:nth-child(3){animation-delay:70ms}
-.list>.item:nth-child(4){animation-delay:105ms}
-.list>.item:nth-child(5){animation-delay:140ms}
-.list>.item:nth-child(6){animation-delay:175ms}
-.list>.item:nth-child(7){animation-delay:210ms}
-.list>.item:nth-child(n+8){animation-delay:240ms}
+.list>.item:nth-child(2){animation-delay:20ms}
+.list>.item:nth-child(3){animation-delay:40ms}
+.list>.item:nth-child(n+4){animation-delay:60ms}
 .item .grow{flex:1 1 240px;min-width:0}
 .item .acts{display:flex;gap:4px;align-items:center;margin-left:auto;flex:0 0 auto;flex-wrap:wrap;justify-content:flex-end}
 .item .ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2377,16 +2374,23 @@ table.md th.r,table.md td.r{text-align:right;font-variant-numeric:tabular-nums}
 table.md tfoot td{font-weight:500;border-top:1px solid var(--md-sys-color-outline);border-bottom:0}
 
 /* ---------- 对话框 ---------- */
-dialog{
+dialog.adminDialog{
   border:0;border-radius:var(--md-shape-xl);padding:24px;max-width:min(560px,calc(100vw - 32px));width:100%;
-  max-height:calc(100vh - 48px);overflow:auto;
+  max-height:calc(100vh - 48px);max-height:calc(100dvh - 48px);overflow:hidden;
   background:var(--md-sys-color-surface-container-high);color:var(--md-sys-color-on-surface);
   box-shadow:var(--md-elev-3);
 }
-dialog[open]{animation:dlgIn var(--dur-l) var(--ease-emph-out) both}
-dialog::backdrop{background:var(--md-sys-color-scrim);animation:fadeIn var(--dur-m) var(--ease-std) both}
-dialog h3{margin:0 0 8px}
-dialog .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:24px;flex-wrap:wrap}
+dialog.adminDialog[open]{display:flex;flex-direction:column;animation:dlgIn var(--dur-m) var(--ease-emph-out) both}
+dialog.adminDialog::backdrop{background:var(--md-sys-color-scrim);animation:fadeIn var(--dur-s) var(--ease-std) both}
+.dlgHead{display:flex;align-items:flex-start;gap:12px;margin-bottom:16px;flex-shrink:0}
+.dlgHead h3{flex:1;min-width:0;padding-top:6px;margin:0}
+.dlgHead .icon{margin:-4px -8px 0 0}
+.dlgBody{min-height:0;overflow:auto;overscroll-behavior:contain;padding:4px;margin:-4px;scrollbar-gutter:stable}
+.dlgBody>p:first-child{margin-top:0}
+.dlgStatus{flex-shrink:0;font-size:13px;line-height:20px;color:var(--md-sys-color-on-surface-variant);margin-top:16px}
+.dlgStatus:empty{display:none}
+.dlgStatus.error{color:var(--md-sys-color-on-error-container);background:var(--md-sys-color-error-container);padding:10px 12px;border-radius:var(--md-shape-s)}
+dialog.adminDialog .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:24px;flex-shrink:0;flex-wrap:wrap}
 .scroll{max-height:46vh;overflow:auto;margin:8px -4px;padding:0 4px}
 
 /* ---------- 提示条 ---------- */
@@ -2395,13 +2399,15 @@ dialog .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:24px;fl
 #snack{
   position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom,0px));
   transform:translate(-50%,16px);
-  opacity:0;visibility:hidden;pointer-events:none;
+  opacity:0;visibility:hidden;pointer-events:none;display:flex;align-items:center;gap:12px;
   background:var(--md-sys-color-inverse-surface);color:var(--md-sys-color-inverse-on-surface);
   padding:14px 16px;border-radius:var(--md-shape-s);box-shadow:var(--md-elev-3);z-index:99;
   max-width:min(560px,calc(100vw - 32px));
   transition:opacity var(--dur-m) var(--ease-std),transform var(--dur-m) var(--ease-emph-out),visibility var(--dur-m) var(--ease-std);
 }
-#snack.on{opacity:1;visibility:visible;transform:translate(-50%,0)}
+#snack.on{opacity:1;visibility:visible;transform:translate(-50%,0);pointer-events:auto}
+#snack .snackMessage{flex:1;min-width:0}
+#snack .icon{color:var(--md-sys-color-inverse-primary);margin:-6px -4px -6px 0}
 #snack:empty{display:none}
 .banner{
   background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container);
@@ -2460,6 +2466,7 @@ pre.code{
     content:"";position:absolute;inset:0;border-radius:var(--md-shape-xl);background:currentColor;opacity:0;
     transition:opacity var(--dur-s) var(--ease-std);pointer-events:none;
   }
+  .navitem:focus-visible::after{opacity:var(--md-state-press)}
   .navitem:hover::after{opacity:var(--md-state-hover)}
   .navitem:active::after{opacity:var(--md-state-press)}
   .navitem .pill{width:auto;height:auto;background:none!important;border-radius:0}
@@ -2499,12 +2506,12 @@ pre.code{
   .stat .n{font-size:26px;line-height:34px}
   button.btn{padding:0 18px}
   button.btn.small{padding:0 14px}
-  dialog{
+  dialog.adminDialog{
     border-radius:var(--md-shape-xl);padding:20px 16px;
-    max-width:calc(100vw - 24px);max-height:calc(100vh - 32px);
+    max-width:calc(100vw - 24px);max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);
   }
-  dialog .actions{margin-top:20px}
-  dialog .actions .btn{flex:1 1 auto}
+  dialog.adminDialog .actions{margin-top:20px}
+  dialog.adminDialog .actions .btn{flex:1 1 auto}
   .scroll{max-height:52vh}
   .login{padding:16px}
   .login .card{padding:24px 20px}
@@ -2534,7 +2541,10 @@ function uiApp() {
     presets: [], config: null, keys: [], cooldown: [], stats: null, usage: null, disguise: null,
   };
   var TAB = 'overview';
-  var discovered = { providerId: null, list: [], picked: {} };
+  var VIEW = 0;
+  var activeDialog = null;
+  var dialogId = 0;
+  var pendingKey = '', creatingKey = false, keyEpoch = 0;
 
   var $ = function (sel, root) { return (root || document).querySelector(sel); };
   var root = $('#root');
@@ -2590,16 +2600,77 @@ function uiApp() {
     try { return new Date(ts).toLocaleString(); } catch (e) { return String(ts); }
   }
 
-  function toast(msg, ms) {
+  function motionDuration(el) {
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 0;
+    try {
+      var raw = window.getComputedStyle(el).getPropertyValue('--dur-m').trim();
+      var value = parseFloat(raw);
+      if (Number.isFinite(value)) return raw.endsWith('ms') ? value : value * 1000;
+    } catch (e) {}
+    return 250; // Non-layout test/older-engine fallback to the existing token.
+  }
+
+  function clearToast() {
     var el = $('#snack');
-    el.textContent = msg;
+    if (!el) return;
+    clearTimeout(el._t); clearTimeout(el._clear);
+    el._version = (el._version || 0) + 1;
+    el._hover = el._focused = false;
+    el.classList.remove('on');
+    el.innerHTML = '';
+  }
+
+  function toast(msg, ms) {
+    // Native modal dialogs live above all z-index layers; report feedback inside them.
+    if (activeDialog && activeDialog.isActive()) { activeDialog.message(msg); return; }
+    var el = $('#snack');
+    if (!el) return;
+    clearTimeout(el._t); clearTimeout(el._clear);
+    var version = el._version = (el._version || 0) + 1;
+    var message = $('.snackMessage', el), close = $('button', el);
+    if (!message || !close) {
+      el.innerHTML = '<span class="snackMessage"></span>' +
+        '<button class="icon" type="button" aria-label="关闭提示">' + svg('close') + '</button>';
+      message = $('.snackMessage', el); close = $('button', el);
+    }
+    message.textContent = msg;
     el.classList.add('on');
-    clearTimeout(el._t);
-    el._t = setTimeout(function () {
+    function hide() {
+      if (version !== el._version) return;
       el.classList.remove('on');
-      // 收起动画放完再清空文本，避免 :empty 立刻把元素抽掉导致动画被打断
-      setTimeout(function () { if (!el.classList.contains('on')) el.textContent = ''; }, 300);
-    }, ms || 3200);
+      el._clear = setTimeout(function () {
+        if (version === el._version) el.innerHTML = '';
+      }, motionDuration(el));
+    }
+    function schedule() {
+      clearTimeout(el._t);
+      if (!el._hover && !el._focused) el._t = setTimeout(hide, ms || 6000);
+    }
+    $('button', el).onclick = function () {
+      var back = $('#pane h2') || $('#pw');
+      if (back) { back.tabIndex = -1; back.focus(); }
+      clearToast();
+    };
+    el.onmouseenter = function () { el._hover = true; clearTimeout(el._t); };
+    el.onfocusin = function () { el._focused = true; clearTimeout(el._t); };
+    el.onmouseleave = function () { el._hover = false; schedule(); };
+    el.onfocusout = function () { el._focused = false; schedule(); };
+    schedule();
+  }
+
+  // A request can update cached state, but must never repaint a newer page.
+  async function runAction(button, task) {
+    if (button._busy) return;
+    var view = VIEW, generation = dialogId;
+    button._busy = true; button.disabled = true; button.setAttribute('aria-busy', 'true');
+    var ctx = {
+      current: function () { return S.authed && VIEW === view && dialogId === generation; },
+      refresh: async function () { var updated = await refresh(view, generation); if (updated) view = VIEW; return updated; },
+      toast: function (msg, ms) { if (ctx.current()) toast(msg, ms); },
+    };
+    try { await task(ctx); }
+    catch (e) { ctx.toast(e.message, 7000); }
+    finally { button._busy = false; button.disabled = false; button.removeAttribute('aria-busy'); }
   }
 
   async function api(path, body) {
@@ -2617,14 +2688,25 @@ function uiApp() {
   }
 
   async function copy(text) {
+    var dialog = activeDialog, view = VIEW;
+    function report(msg) {
+      if (VIEW !== view || (dialog && !dialog.isActive())) return;
+      toast(msg);
+    }
     try {
       await navigator.clipboard.writeText(text);
-      toast('已复制');
+      report('已复制');
     } catch (e) {
+      if (VIEW !== view || (dialog && !dialog.isActive())) return;
+      var restoreFocus = document.activeElement;
       var ta = document.createElement('textarea');
-      ta.value = text; document.body.appendChild(ta); ta.select();
-      try { document.execCommand('copy'); toast('已复制'); } catch (e2) { toast('复制失败，请手动选中'); }
+      ta.value = text; (dialog || document.body).appendChild(ta); ta.select();
+      try {
+        if (!document.execCommand('copy')) throw new Error('copy failed');
+        report('已复制');
+      } catch (e2) { report('复制失败，请手动选中'); }
       ta.remove();
+      if (restoreFocus && restoreFocus.isConnected) restoreFocus.focus();
     }
   }
 
@@ -2653,12 +2735,20 @@ function uiApp() {
     S.defaults = data.defaults;
   }
 
-  async function refresh() { await loadState(); render(); }
+  async function refresh(view, generation) {
+    await loadState();
+    if (view !== undefined && (view !== VIEW || generation !== dialogId)) return false;
+    render();
+    return true;
+  }
 
   // ---------- 渲染 ----------
 
   function render() {
-    if (!S.authed) { closeNav(); renderLogin(); return; }
+    VIEW++;
+    if (activeDialog) activeDialog.dismiss(false);
+    clearToast();
+    if (!S.authed) { keyEpoch++; pendingKey = ''; creatingKey = false; closeNav(); renderLogin(); return; }
     closeNav();
     root.innerHTML = shell();
     bindShell();
@@ -2703,7 +2793,7 @@ function uiApp() {
 
   function themeItem() {
     var dark = isDark();
-    return '<button class="navitem" id="themeBtn" type="button" title="夜间模式切换">' +
+    return '<button class="navitem" id="themeBtn" type="button" title="夜间模式切换" aria-pressed="' + dark + '">' +
       '<span class="pill">' + svg(dark ? 'sun' : 'moon') + '</span>' +
       '<span class="rl">夜间模式切换</span>' +
       '<span class="themestate">' + (dark ? '深色' : '浅色') + '</span></button>';
@@ -2742,15 +2832,28 @@ function uiApp() {
       '<main><div class="wrap" id="pane"></div></main></div>';
   }
 
+  var mobileNav = window.matchMedia ? window.matchMedia('(max-width: 840px)') : null;
+  function syncNav() {
+    var open = document.body.classList.contains('nav-open');
+    var rail = $('#rail'), main = $('main'), top = $('.topbar');
+    if (rail) rail.inert = Boolean(mobileNav && mobileNav.matches && !open);
+    if (main) main.inert = open;
+    if (top) top.inert = open;
+    var b = $('#menuBtn'); if (b) b.setAttribute('aria-expanded', String(open));
+  }
   function openNav() {
+    if (activeDialog || !mobileNav || !mobileNav.matches) return;
     document.body.classList.add('nav-open');
-    var b = $('#menuBtn'); if (b) b.setAttribute('aria-expanded', 'true');
-    var first = $('#rail .navitem'); if (first) first.focus();
+    syncNav();
+    var first = $('#navClose'); if (first) first.focus();
   }
   function closeNav() {
+    var wasOpen = document.body.classList.contains('nav-open');
     document.body.classList.remove('nav-open');
-    var b = $('#menuBtn'); if (b) b.setAttribute('aria-expanded', 'false');
+    syncNav();
+    var b = $('#menuBtn'); if (wasOpen && b) b.focus();
   }
+  if (mobileNav && mobileNav.addEventListener) mobileNav.addEventListener('change', function () { closeNav(); });
   function toggleNav() {
     if (document.body.classList.contains('nav-open')) closeNav(); else openNav();
   }
@@ -2759,7 +2862,11 @@ function uiApp() {
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem('gw-theme', next); } catch (e) {}
     var foot = $('.railfoot');
-    if (foot) { foot.innerHTML = themeItem(); bindTheme(); }
+    if (foot) {
+      var focused = document.activeElement && document.activeElement.id === 'themeBtn';
+      foot.innerHTML = themeItem(); bindTheme();
+      if (focused) $('#themeBtn').focus();
+    }
   }
 
   function bindTheme() {
@@ -2775,23 +2882,32 @@ function uiApp() {
       b.onclick = function () { location.href = b.dataset.href; };
     });
     bindTheme();
+    syncNav();
     $('#menuBtn').onclick = toggleNav;
     $('#navClose').onclick = closeNav;
     $('#scrim').onclick = closeNav;
-    $('#reloadBtn').onclick = async function () {
+    $('#reloadBtn').onclick = function () {
       var b = this;
-      b.classList.add('spinning'); b.disabled = true;
-      try { await refresh(); toast('已刷新'); }
-      catch (e) { toast(e.message); b.classList.remove('spinning'); b.disabled = false; }
+      return runAction(b, async function (ctx) {
+        b.classList.add('spinning');
+        try { await ctx.refresh(); ctx.toast('已刷新'); }
+        finally { b.classList.remove('spinning'); }
+      });
     };
-    $('#logoutBtn').onclick = async function () {
-      await api('logout', {});
-      S.authed = false; render();
+    $('#logoutBtn').onclick = function () {
+      return runAction(this, async function () { await api('logout', {}); S.authed = false; render(); });
     };
   }
 
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && document.body.classList.contains('nav-open')) closeNav();
+    if (activeDialog || !document.body.classList.contains('nav-open')) return;
+    if (e.key === 'Escape') { e.preventDefault(); closeNav(); }
+    if (e.key === 'Tab') {
+      var list = Array.from($('#rail').querySelectorAll('button')).filter(function (b) { return !b.disabled && b.getClientRects().length; });
+      var first = list[0], last = list[list.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
   });
 
   function renderTab() {
@@ -2869,7 +2985,9 @@ function uiApp() {
 
     pane.querySelectorAll('[data-copy]').forEach(function (b) { b.onclick = function () { copy(b.dataset.copy); }; });
     var cc = $('#clearCd');
-    if (cc) cc.onclick = async function () { await api('cooldown/clear', {}); await refresh(); toast('冷却已解除'); };
+    if (cc) cc.onclick = function () { return runAction(this, async function (ctx) {
+      await api('cooldown/clear', {}); await ctx.refresh(); ctx.toast('冷却已解除');
+    }); };
   }
 
   function stat(label, n) {
@@ -2906,19 +3024,17 @@ function uiApp() {
       b.onclick = function () { providerDialog(S.config.providers.filter(function (p) { return p.id === b.dataset.edit; })[0]); };
     });
     pane.querySelectorAll('[data-del]').forEach(function (b) {
-      b.onclick = async function () {
-        if (!confirm('删除这个提供商？它名下已加入调用链的模型会一并删除。')) return;
-        await api('providers/delete', { id: b.dataset.del });
-        await refresh(); toast('已删除');
+      b.onclick = function () {
+        confirmAction('删除提供商', '删除这个提供商？它名下已加入调用链的模型会一并删除。此操作不可撤销。',
+          '删除提供商', 'providers/delete', { id: b.dataset.del }, '已删除');
       };
     });
     pane.querySelectorAll('[data-test]').forEach(function (b) {
-      b.onclick = async function () {
-        b.disabled = true; b.textContent = '测试中';
-        try { var r = await api('providers/test', { id: b.dataset.test }); toast((r.ok ? '成功：' : '失败：') + r.message + ' (' + r.ms + 'ms)', 5000); }
-        catch (e) { toast(e.message); }
-        b.disabled = false; b.textContent = '测试';
-      };
+      b.onclick = function () { return runAction(b, async function (ctx) {
+        b.textContent = '测试中';
+        try { var r = await api('providers/test', { id: b.dataset.test }); ctx.toast((r.ok ? '成功：' : '失败：') + r.message + ' (' + r.ms + 'ms)', 7000); }
+        finally { b.textContent = '测试'; }
+      }); };
     });
     pane.querySelectorAll('[data-discover]').forEach(function (b) {
       b.onclick = function () { discoverDialog(b.dataset.discover); };
@@ -2960,7 +3076,7 @@ function uiApp() {
     authSel.onchange = function () { $('#customAuth', dlg).style.display = authSel.value === 'custom' ? 'block' : 'none'; };
     syncPreset(false);
 
-    $('#dlgOk', dlg).onclick = async function () {
+    dlg.setAction(async function (ctx) {
       var payload = {
         id: existing ? existing.id : undefined,
         type: typeSel.value,
@@ -2972,38 +3088,42 @@ function uiApp() {
         authHeaderPrefix: $('#pHeadPrefix', dlg).value.trim(),
         enabled: $('#pEnabled', dlg).checked,
       };
-      try {
-        await api('providers/save', { provider: payload });
-        dlg.close(); dlg.remove();
-        await refresh(); toast('已保存');
-      } catch (e) { toast(e.message); }
-    };
+      await api('providers/save', { provider: payload });
+      await ctx.finish('已保存');
+    });
   }
 
   async function discoverDialog(providerId) {
     var prov = S.config.providers.filter(function (p) { return p.id === providerId; })[0];
-    var dlg = mkDialog('搜索 ' + esc(prov.name) + ' 的模型',
-      '<p class="body-m muted">正在用这把 key 请求上游的 /models…</p><div id="dList"></div>', '添加所选');
+    var dlg = mkDialog('搜索 ' + prov.name + ' 的模型',
+      '<p class="body-m muted" id="dIntro">正在用这把 key 请求上游的 /models…</p><div id="dList"></div>', '添加所选');
+    dlg.message('正在搜索上游模型…');
     $('#dlgOk', dlg).disabled = true;
 
     var r;
     try { r = await api('providers/discover', { id: providerId }); }
-    catch (e) { $('#dList', dlg).innerHTML = '<div class="banner">' + esc(e.message) + '</div>'; return; }
+    catch (e) {
+      if (dlg.isActive()) { $('#dIntro', dlg).textContent = '搜索未完成，请关闭后重试。'; dlg.message(e.message, true); }
+      return;
+    }
+    if (!dlg.isActive()) return;
+    $('#dIntro', dlg).textContent = r.ok ? '勾选要加入调用链的模型，或手工填写上游 ID。' : '无法读取上游列表，可手工添加模型。';
+    dlg.message(r.ok ? '搜索完成，共 ' + r.count + ' 个模型' : '搜索失败，可手工添加模型');
     if (!r.ok) {
       $('#dList', dlg).innerHTML = '<div class="banner">' + esc(r.message) + '</div>' +
         '<p class="body-s muted">也可以直接手工填模型名：把上游模型 ID 写进下面的输入框。</p>' +
         '<div class="field"><label for="manual">手工添加（逗号分隔）</label><input id="manual" class="mono" placeholder="deepseek-chat, deepseek-reasoner"></div>';
       $('#dlgOk', dlg).disabled = false;
-      $('#dlgOk', dlg).onclick = async function () {
+      dlg.setAction(async function (ctx) {
         var ids = ($('#manual', dlg).value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
-        if (!ids.length) return toast('先填至少一个模型名');
+        if (!ids.length) throw new Error('先填至少一个模型名');
         await api('models/add', { providerId: providerId, models: ids.map(function (id) { return { id: id }; }) });
-        dlg.close(); dlg.remove(); await refresh(); toast('已添加 ' + ids.length + ' 个');
-      };
+        await ctx.finish('已添加 ' + ids.length + ' 个');
+      });
       return;
     }
 
-    discovered = { providerId: providerId, list: r.models, picked: {} };
+    var discovered = { providerId: providerId, list: r.models, picked: {} };
     $('#dlgOk', dlg).disabled = false;
     $('#dList', dlg).innerHTML =
       '<div class="field" style="margin-bottom:12px"><label for="filter">筛选（共 ' + r.count + ' 个）</label><input id="filter" placeholder="输入关键字，比如 flash / pro / vl"></div>' +
@@ -3048,22 +3168,19 @@ function uiApp() {
     $('#selNone', dlg).onclick = function () { discovered.picked = {}; paint(); $('#cnt', dlg).textContent = '已选 0'; };
     paint();
 
-    $('#dlgOk', dlg).onclick = async function () {
+    dlg.setAction(async function (ctx) {
       var picked = Object.keys(discovered.picked);
       var manual = ($('#manual', dlg).value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
       // 手工填的和勾选的合并去重（同一上游模型 ID 重复添加服务端本来就会跳过）
       var ids = picked.concat(manual.filter(function (id) { return picked.indexOf(id) < 0; }));
-      if (!ids.length) return toast('先勾选或手工填至少一个模型');
+      if (!ids.length) throw new Error('先勾选或手工填至少一个模型');
       var payload = ids.map(function (id) {
         var m = discovered.list.filter(function (x) { return x.id === id; })[0];
         return m ? { id: id, kind: m.kind, caps: m.caps } : { id: id };
       });
-      try {
-        var res = await api('models/add', { providerId: providerId, models: payload });
-        dlg.close(); dlg.remove();
-        await refresh(); toast('已加入调用链 ' + res.added + ' 个模型');
-      } catch (e) { toast(e.message); }
-    };
+      var res = await api('models/add', { providerId: providerId, models: payload });
+      await ctx.finish('已加入调用链 ' + res.added + ' 个模型');
+    });
   }
 
   // ---------- 模型链 ----------
@@ -3104,7 +3221,7 @@ function uiApp() {
       (models.length ? '<div class="list">' + rows + '</div>' : '<div class="empty">调用链是空的。先到「提供商」搜索并添加模型。</div>');
 
     pane.querySelectorAll('[data-up],[data-down]').forEach(function (b) {
-      b.onclick = async function () {
+      b.onclick = function () { return runAction(b, async function (ctx) {
         var id = b.dataset.up || b.dataset.down;
         var ids = models.map(function (m) { return m.id; });
         var i = ids.indexOf(id);
@@ -3112,25 +3229,26 @@ function uiApp() {
         if (j < 0 || j >= ids.length) return;
         ids[i] = ids[j]; ids[j] = id;
         await api('models/reorder', { ids: ids });
-        await refresh();
-      };
+        await ctx.refresh();
+      }); };
     });
     pane.querySelectorAll('[data-default]').forEach(function (b) {
-      b.onclick = async function () { await api('models/default', { id: b.dataset.default }); await refresh(); toast('已设为默认模型'); };
+      b.onclick = function () { return runAction(b, async function (ctx) {
+        await api('models/default', { id: b.dataset.default }); await ctx.refresh(); ctx.toast('已设为默认模型');
+      }); };
     });
     pane.querySelectorAll('[data-del]').forEach(function (b) {
-      b.onclick = async function () {
-        if (!confirm('把这个模型移出调用链？')) return;
-        await api('models/delete', { id: b.dataset.del }); await refresh(); toast('已移除');
+      b.onclick = function () {
+        confirmAction('移除模型', '把这个模型移出调用链？此操作不可撤销。', '移除模型',
+          'models/delete', { id: b.dataset.del }, '已移除');
       };
     });
     pane.querySelectorAll('[data-test]').forEach(function (b) {
-      b.onclick = async function () {
-        b.disabled = true; b.textContent = '…';
-        try { var r = await api('models/test', { id: b.dataset.test }); toast((r.ok ? '成功：' : '失败 ' + r.status + '：') + r.message + ' (' + r.ms + 'ms)', 6000); }
-        catch (e) { toast(e.message); }
-        b.disabled = false; b.textContent = '测试';
-      };
+      b.onclick = function () { return runAction(b, async function (ctx) {
+        b.textContent = '测试中';
+        try { var r = await api('models/test', { id: b.dataset.test }); ctx.toast((r.ok ? '成功：' : '失败 ' + r.status + '：') + r.message + ' (' + r.ms + 'ms)', 7000); }
+        finally { b.textContent = '测试'; }
+      }); };
     });
     pane.querySelectorAll('[data-edit]').forEach(function (b) {
       b.onclick = function () { modelDialog(models.filter(function (m) { return m.id === b.dataset.edit; })[0]); };
@@ -3158,24 +3276,22 @@ function uiApp() {
       '<label class="switch"><input type="checkbox" id="mEnabled"' + (m.enabled !== false ? ' checked' : '') + '><span class="track"></span><span class="label-l">在调用链中启用</span></label>',
       '保存');
 
-    $('#dlgOk', dlg).onclick = async function () {
+    dlg.setAction(async function (ctx) {
       var caps = {};
       dlg.querySelectorAll('[data-cap]').forEach(function (cb) { caps[cb.dataset.cap] = cb.checked; });
-      try {
-        await api('models/save', {
-          model: {
-            id: m.id,
-            alias: $('#mAlias', dlg).value.trim(),
-            model: $('#mUp', dlg).value.trim(),
-            kind: $('#mKind', dlg).value,
-            caps: caps,
-            enabled: $('#mEnabled', dlg).checked,
-            dropParams: ($('#mDrop', dlg).value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean),
-          },
-        });
-        dlg.close(); dlg.remove(); await refresh(); toast('已保存');
-      } catch (e) { toast(e.message); }
-    };
+      await api('models/save', {
+        model: {
+          id: m.id,
+          alias: $('#mAlias', dlg).value.trim(),
+          model: $('#mUp', dlg).value.trim(),
+          kind: $('#mKind', dlg).value,
+          caps: caps,
+          enabled: $('#mEnabled', dlg).checked,
+          dropParams: ($('#mDrop', dlg).value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean),
+        },
+      });
+      await ctx.finish('已保存');
+    });
   }
 
   // ---------- 密钥 ----------
@@ -3194,44 +3310,74 @@ function uiApp() {
 
     pane.innerHTML = warnings() +
       '<div class="head"><h2 class="headline-s">网关密钥</h2><span class="spacer"></span><button class="btn" id="newKey">' + svg('plus', 'sm') + '创建密钥</button></div>' +
-      '<p class="sub body-m">这是外部客户端用来调网关的 key。KV 里只存 SHA-256，明文只在创建那一刻显示一次，关掉就再也看不到了。</p>' +
+      '<p class="sub body-m">这是外部客户端用来调网关的 key。KV 里只存 SHA-256，创建后的明文请立刻复制保存。未保存的密钥仅暂留当前页面内存，刷新或退出后无法找回。</p>' +
       '<div id="freshKey"></div>' +
       (S.keys.length ? '<div class="list">' + rows + '</div>' : '<div class="empty">还没有密钥。创建一个，然后填进客户端的 API Key 栏。</div>');
 
+    paintPendingKey();
     $('#newKey').onclick = function () {
+      if (creatingKey || pendingKey) return;
       var dlg = mkDialog('创建网关密钥', '<div class="field"><label for="kName">密钥备注（必填）</label><input id="kName" placeholder="例如：AstrBot、笔记本"></div>' +
-        '<p class="body-s muted">备注会显示在密钥列表和用量页里，用来区分是哪个客户端在调。创建后明文只显示一次，请立刻复制保存。</p>', '下一步');
-      $('#dlgOk', dlg).onclick = async function () {
+        '<p class="body-s muted">备注会显示在密钥列表和用量页里。创建后请立刻复制保存；未保存的明文仅暂留当前页面内存。关闭提交中的窗口不会取消创建；返回后可在密钥页查看。</p>', '下一步');
+      dlg.setAction(async function (ctx) {
         var name = $('#kName', dlg).value.trim();
-        if (!name) { toast('请输入密钥备注'); $('#kName', dlg).focus(); return; }
+        if (!name) throw new Error('请输入密钥备注');
+        if (creatingKey || pendingKey) throw new Error('请先保存刚创建的密钥');
+        var epoch = keyEpoch;
+        creatingKey = true; paintPendingKey();
         try {
           var r = await api('keys/create', { name: name });
-          dlg.close(); dlg.remove();
-          await refresh();
-          showFreshKey(r.key);
-        } catch (e) { toast(e.message); }
-      };
+          if (!S.authed || epoch !== keyEpoch) return;
+          pendingKey = r.key;
+          var freshDialog = null;
+          if (ctx.current()) { dlg.dismiss(false); showFreshKey(pendingKey); freshDialog = activeDialog; }
+          else paintPendingKey(); // No late modal/focus steal: explicit reveal on Keys.
+          try { await loadState(); }
+          catch (e) {
+            if (freshDialog && freshDialog.isActive()) freshDialog.message('密钥已创建；列表刷新失败：' + e.message, true);
+          }
+        } finally {
+          if (epoch === keyEpoch) { creatingKey = false; paintPendingKey(); }
+        }
+      });
     };
     pane.querySelectorAll('[data-toggle]').forEach(function (b) {
-      b.onclick = async function () { await api('keys/toggle', { id: b.dataset.toggle, enabled: b.dataset.en === '1' }); await refresh(); };
+      b.onclick = function () { return runAction(b, async function (ctx) {
+        await api('keys/toggle', { id: b.dataset.toggle, enabled: b.dataset.en === '1' }); await ctx.refresh();
+      }); };
     });
     pane.querySelectorAll('[data-del]').forEach(function (b) {
-      b.onclick = async function () {
-        if (!confirm('删除这把密钥？正在用它的客户端会立刻 401。')) return;
-        await api('keys/delete', { id: b.dataset.del }); await refresh(); toast('已删除');
+      b.onclick = function () {
+        confirmAction('删除密钥', '删除这把密钥？正在用它的客户端会立刻 401。此操作不可撤销。', '删除密钥',
+          'keys/delete', { id: b.dataset.del }, '已删除');
       };
     });
   }
 
+  function paintPendingKey() {
+    if (!S.authed || TAB !== 'keys') return;
+    var box = $('#freshKey'), button = $('#newKey');
+    if (button) button.disabled = creatingKey || Boolean(pendingKey);
+    if (!box) return;
+    box.innerHTML = pendingKey ? '<div class="banner info" role="status">新密钥已创建，尚未保存。仅保存在当前页面内存中，刷新或退出会丢失。' +
+      '<div style="margin-top:12px"><button class="btn tonal small" type="button" id="revealKey">查看并保存新密钥</button></div></div>' :
+      creatingKey ? '<p class="body-s muted" role="status">正在创建密钥，请稍候…</p>' : '';
+    var reveal = $('#revealKey');
+    if (reveal) reveal.onclick = function () { showFreshKey(pendingKey); };
+  }
+
   function showFreshKey(key) {
-    var box = $('#freshKey');
-    box.innerHTML = '<div class="card elev"><h3 class="title-m">新密钥（只显示这一次）</h3>' +
-      '<p class="body-m muted">刷新页面后就查不到了，现在复制走。</p>' +
-      '<div class="keyout" id="kv">' + esc(key) + '</div>' +
-      '<div class="row" style="margin-top:12px"><button class="btn" id="kCopy">' + svg('copy', 'sm') + '复制密钥</button>' +
-      '<button class="btn text" id="kHide">我已保存，隐藏</button></div></div>';
-    $('#kCopy').onclick = function () { copy(key); };
-    $('#kHide').onclick = function () { box.innerHTML = ''; };
+    // Present the one-time secret before refreshing; a failed list request must not lose it.
+    var dlg = mkDialog('新密钥（请立即保存）',
+      '<p class="body-m muted">现在复制并保存。点击「我已保存」后清除；Escape/关闭仅隐藏，刷新或退出会丢失。</p>' +
+      '<div class="keyout" tabindex="0">' + esc(key) + '</div>' +
+      '<div class="row" style="margin-top:12px"><button class="btn tonal" type="button" id="kCopy">' + svg('copy', 'sm') + '复制密钥</button></div>',
+      '我已保存，关闭', { initial: '#kCopy', onDismiss: function () {
+        render(); var b = $('#newKey'); if (b) b.focus();
+      } });
+    $('#dlgCancel', dlg).remove();
+    $('#kCopy', dlg).onclick = function () { copy(key); };
+    $('#dlgOk', dlg).onclick = function () { pendingKey = ''; dlg.dismiss(); };
   }
 
   // ---------- 用量 ----------
@@ -3288,7 +3434,7 @@ function uiApp() {
         var eps = (k.byEndpoint || []).map(function (e) {
           return '<span class="chip">' + esc(e.name) + ' · ' + fmt(e.calls) + '</span>';
         }).join('');
-        mkDialog('明细 · ' + esc(k.name || '未命名'),
+        mkDialog('明细 · ' + (k.name || '未命名'),
           '<div class="chips" style="margin-bottom:16px">' + (eps || '<span class="chip">无</span>') + '</div>' +
           (models
             ? '<div class="tablewrap"><table class="md" style="min-width:340px"><thead><tr><th>模型</th><th class="r">次数</th><th class="r">tokens</th></tr></thead><tbody>' + models + '</tbody></table></div>'
@@ -3297,10 +3443,8 @@ function uiApp() {
       };
     });
 
-    $('#resetUsage').onclick = async function () {
-      if (!confirm('清空所有密钥的用量统计？这个动作不可撤销。')) return;
-      try { await api('usage/reset', {}); await refresh(); toast('用量已清空'); }
-      catch (e) { toast(e.message); }
+    $('#resetUsage').onclick = function () {
+      confirmAction('重置用量统计', '清空所有密钥的用量统计？这个动作不可撤销。', '清空统计', 'usage/reset', {}, '用量已清空');
     };
   }
 
@@ -3346,33 +3490,33 @@ function uiApp() {
       '<p class="body-m muted">导出内容包含上游 API Key 明文，请当密码文件保管。</p>' +
       '<div class="row"><button class="btn tonal" id="expBtn">导出配置</button><button class="btn outlined" id="impBtn">导入配置</button></div></div>';
 
-    $('#saveSet').onclick = async function () {
+    $('#saveSet').onclick = function () { return runAction(this, async function (ctx) {
       var payload = {};
       pane.querySelectorAll('[data-set]').forEach(function (el) {
         payload[el.dataset.set] = el.type === 'checkbox' ? el.checked : Number(el.value);
       });
-      try { await api('settings/save', { settings: payload }); await refresh(); toast('设置已保存'); }
-      catch (e) { toast(e.message); }
-    };
-    $('#expBtn').onclick = async function () {
+      await api('settings/save', { settings: payload }); await ctx.refresh(); ctx.toast('设置已保存');
+    }); };
+    $('#expBtn').onclick = function () { return runAction(this, async function (ctx) {
       var r = await api('export');
+      if (!ctx.current()) return;
       var blob = new Blob([JSON.stringify(r.config, null, 2)], { type: 'application/json' });
       var a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = 'llm-gateway-config.json';
       a.click();
       setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-    };
+      ctx.toast('配置已导出，请妥善保管 API Key');
+    }); };
     $('#impBtn').onclick = function () {
-      var dlg = mkDialog('导入配置', '<div class="field"><label for="impText">粘贴导出的 JSON</label><textarea id="impText" style="min-height:200px"></textarea></div><p class="body-s muted">导入会整体覆盖现有的提供商、模型和设置。网关密钥不受影响。</p>', '覆盖导入');
-      $('#dlgOk', dlg).onclick = async function () {
-        try {
-          var cfg = JSON.parse($('#impText', dlg).value);
-          var r = await api('import', { config: cfg });
-          dlg.close(); dlg.remove(); await refresh();
-          toast('已导入 ' + r.providers + ' 个提供商 / ' + r.models + ' 个模型');
-        } catch (e) { toast('导入失败：' + e.message); }
-      };
+      var dlg = mkDialog('导入配置', '<div class="field"><label for="impText">粘贴导出的 JSON</label><textarea id="impText" style="min-height:200px"></textarea></div><p class="body-s muted">导入会整体覆盖现有的提供商、模型和设置。网关密钥不受影响。此操作不可撤销；请先导出备份。</p>', '覆盖导入', { danger: true });
+      dlg.setAction(async function (ctx) {
+        var cfg;
+        try { cfg = JSON.parse($('#impText', dlg).value); }
+        catch (e) { throw new Error('导入失败：JSON 格式无效'); }
+        var r = await api('import', { config: cfg });
+        await ctx.finish('已导入 ' + r.providers + ' 个提供商 / ' + r.models + ' 个模型');
+      });
     };
   }
 
@@ -3381,7 +3525,7 @@ function uiApp() {
       '<span><span class="label-l">' + esc(label) + '</span><br><span class="body-s muted">' + esc(hint) + '</span></span></label>';
   }
   function numField(key, label, val, hint) {
-    return '<div class="field" style="margin-top:12px"><label>' + esc(label) + '</label><input type="number" data-set="' + key + '" value="' + esc(String(val)) + '"><div class="hint">' + esc(hint) + '</div></div>';
+    return '<div class="field" style="margin-top:12px"><label for="set-' + key + '">' + esc(label) + '</label><input id="set-' + key + '" type="number" data-set="' + key + '" value="' + esc(String(val)) + '" aria-describedby="hint-' + key + '"><div class="hint" id="hint-' + key + '">' + esc(hint) + '</div></div>';
   }
 
   // ---------- 优选 IP ----------
@@ -3410,14 +3554,19 @@ function uiApp() {
       '本机跑 CloudflareSpeedTest 拿到延迟最低的几个 IP，写进 hosts 或者代理软件的分流规则里。' +
       '如果用的是 <span class="mono">*.pages.dev</span>，想优选就得先绑一个自己的域名。</p></div>';
 
+    var traceRequest = 0;
     async function trace() {
-      var out = $('#traceOut');
+      var request = ++traceRequest;
+      var out = $('#traceOut', pane);
+      var btn = $('#traceBtn', pane);
+      btn.disabled = true;
       out.innerHTML = '<span class="chip">探测中…</span>';
       try {
         var t0 = performance.now();
         var res = await fetch('/cdn-cgi/trace?_=' + Date.now(), { cache: 'no-store' });
         var ms = Math.round(performance.now() - t0);
         var txt = await res.text();
+        if (!out.isConnected || request !== traceRequest) return;
         var kv = {};
         txt.split('\n').forEach(function (line) {
           var i = line.indexOf('=');
@@ -3429,26 +3578,28 @@ function uiApp() {
           '<span class="chip">' + ms + 'ms</span>' +
           '<span class="chip">' + esc(kv.http || '') + '</span>';
       } catch (e) {
-        out.innerHTML = '<span class="chip err">探测失败：' + esc(e.message) + '</span>';
-      }
+        if (out.isConnected && request === traceRequest) out.innerHTML = '<span class="chip err">探测失败：' + esc(e.message) + '</span>';
+      } finally { if (request === traceRequest) btn.disabled = false; }
     }
 
     $('#traceBtn').onclick = trace;
     $('#pingBtn').onclick = async function () {
-      var btn = this; btn.disabled = true;
+      var btn = this; if (btn.disabled) return; btn.disabled = true;
+      var out = $('#pingOut', pane);
       var times = [];
       for (var i = 0; i < 10; i++) {
         var t0 = performance.now();
         try { await fetch('/cdn-cgi/trace?_=' + Math.random(), { cache: 'no-store' }); times.push(performance.now() - t0); }
         catch (e) { /* 忽略单次失败 */ }
+        if (!out.isConnected) { btn.disabled = false; return; }
       }
       btn.disabled = false;
-      if (!times.length) { $('#pingOut').innerHTML = '<div class="banner">全部失败。</div>'; return; }
+      if (!times.length) { out.innerHTML = '<div class="banner">全部失败。</div>'; return; }
       times.sort(function (a, b) { return a - b; });
       var min = Math.round(times[0]);
       var med = Math.round(times[Math.floor(times.length / 2)]);
       var max = Math.round(times[times.length - 1]);
-      $('#pingOut').innerHTML = '<div class="chips"><span class="chip ok">最快 ' + min + 'ms</span>' +
+      out.innerHTML = '<div class="chips"><span class="chip ok">最快 ' + min + 'ms</span>' +
         '<span class="chip pri">中位 ' + med + 'ms</span><span class="chip">最慢 ' + max + 'ms</span>' +
         '<span class="chip">样本 ' + times.length + '</span></div>' +
         '<p class="body-s muted" style="margin-top:8px">中位数低于 120ms 基本没有优化空间；高于 250ms 或者波动很大，换 IP 通常能明显改善。</p>';
@@ -3467,19 +3618,134 @@ function uiApp() {
 
   // ---------- 对话框 ----------
 
-  function mkDialog(title, inner, okLabel) {
+  function mkDialog(title, inner, okLabel, options) {
+    options = options || {};
+    if (activeDialog) activeDialog.dismiss(false);
+    closeNav(); clearToast();
+    var previous = document.activeElement;
+    var view = VIEW;
     var dlg = document.createElement('dialog');
+    var id = 'admin-dialog-' + (++dialogId);
     var onlyClose = okLabel === '关闭';
-    dlg.innerHTML = '<h3 class="title-l">' + title + '</h3><div class="dlgBody">' + inner + '</div>' +
+    var closed = false;
+    var busy = false;
+    var bodyLocked = document.body.classList.contains('dialog-open');
+    dlg.className = 'adminDialog';
+    dlg.setAttribute('aria-labelledby', id);
+    dlg.innerHTML = '<div class="dlgHead"><h3 class="title-l" id="' + id + '" tabindex="-1">' + esc(title) + '</h3>' +
+      '<button class="icon" type="button" id="dlgClose" aria-label="关闭对话框">' + svg('close') + '</button></div>' +
+      '<div class="dlgBody">' + inner + '</div>' +
+      '<div class="dlgStatus" id="dlgStatus" role="status" aria-live="polite" aria-atomic="true"></div>' +
       '<div class="actions">' +
-      (onlyClose ? '' : '<button class="btn text" id="dlgCancel">取消</button>') +
-      '<button class="btn" id="dlgOk">' + esc(okLabel || '确定') + '</button></div>';
+      (onlyClose ? '' : '<button class="btn text" type="button" id="dlgCancel">取消</button>') +
+      '<button class="btn' + (options.danger ? ' danger' : '') + '" type="button" id="dlgOk">' + esc(okLabel || '确定') + '</button></div>';
+    dlg.isActive = function () { return !closed && activeDialog === dlg && S.authed && VIEW === view; };
+    dlg.message = function (msg, error) {
+      if (!dlg.isActive()) return;
+      var status = $('#dlgStatus', dlg);
+      status.classList.toggle('error', Boolean(error));
+      status.textContent = msg;
+    };
+    function focusables() {
+      return Array.from(dlg.querySelectorAll('button, input, select, textarea, a[href], [tabindex]')).filter(function (el) {
+        return !el.disabled && el.tabIndex >= 0 && !el.hidden && el.getClientRects().length;
+      });
+    }
+    function initialFocus() {
+      var target = options.initial ? $(options.initial, dlg) : $('.dlgBody input, .dlgBody select, .dlgBody textarea', dlg);
+      if (!target || target.disabled || !target.getClientRects().length) target = $('h3', dlg);
+      target.focus();
+    }
+    function cleanup(restore) {
+      if (closed) return;
+      closed = true;
+      if (activeDialog === dlg) activeDialog = null;
+      document.removeEventListener('focusin', containFocus);
+      if (!bodyLocked) document.body.classList.remove('dialog-open');
+      dlg.remove();
+      if (restore !== false && VIEW === view) {
+        var target = previous && previous.isConnected && !previous.disabled ? previous : $('#pane h2') || $('#pw');
+        if (target) { if (target !== previous) target.tabIndex = -1; target.focus(); }
+        if (options.onDismiss) options.onDismiss();
+      }
+    }
+    dlg.dismiss = function (restore) {
+      if (closed) return;
+      // cleanup first makes even already-queued callbacks harmless.
+      cleanup(restore);
+      if (dlg.open) dlg.close();
+    };
+    function requestClose() { dlg.dismiss(); }
+    function containFocus(e) {
+      if (dlg.isActive() && !dlg.contains(e.target)) initialFocus();
+    }
+    dlg.addEventListener('cancel', function (e) { e.preventDefault(); requestClose(); });
+    dlg.addEventListener('close', function () { cleanup(); });
+    dlg.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); requestClose(); return; }
+      if (e.key !== 'Tab') return;
+      var list = focusables();
+      var first = list[0], last = list[list.length - 1];
+      if (!first) { e.preventDefault(); $('h3', dlg).focus(); return; }
+      if (e.shiftKey && (document.activeElement === first || !list.includes(document.activeElement))) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && (document.activeElement === last || !list.includes(document.activeElement))) { e.preventDefault(); first.focus(); }
+    });
+    $('#dlgClose', dlg).onclick = requestClose;
+    if (onlyClose) $('#dlgOk', dlg).onclick = requestClose;
+    else $('#dlgCancel', dlg).onclick = requestClose;
+    dlg.setAction = function (task) {
+      var mutationComplete = false, finishMessage;
+      $('#dlgOk', dlg).onclick = async function () {
+        if (busy || !dlg.isActive()) return;
+        busy = true;
+        dlg.setAttribute('aria-busy', 'true');
+        var disabled = Array.from(dlg.querySelectorAll('button, input, select, textarea')).map(function (el) {
+          var was = el.disabled;
+          if (el.id !== 'dlgClose' && el.id !== 'dlgCancel') el.disabled = true;
+          return [el, was];
+        });
+        if (mutationComplete) dlg.message('正在刷新列表，请稍候…');
+        else dlg.message('正在提交；关闭后操作仍可能完成。');
+        var ctx = {
+          current: dlg.isActive,
+          finish: async function (msg) {
+            if (!dlg.isActive()) return false;
+            mutationComplete = true; finishMessage = msg;
+            try { await loadState(); }
+            catch (e) { throw new Error('操作已完成，刷新失败。点「重试刷新」不会重复提交。' + e.message); }
+            if (!dlg.isActive()) return false;
+            dlg.dismiss(false);
+            render();
+            var heading = $('#pane h2'); if (heading) { heading.tabIndex = -1; heading.focus(); }
+            if (msg) toast(msg);
+            return true;
+          },
+        };
+        try { if (mutationComplete) await ctx.finish(finishMessage); else await task(ctx); }
+        catch (e) { if (dlg.isActive()) dlg.message(e.message, true); }
+        finally {
+          busy = false;
+          dlg.removeAttribute('aria-busy');
+          disabled.forEach(function (item) { item[0].disabled = item[1]; });
+          if (dlg.isActive() && mutationComplete) $('#dlgOk', dlg).textContent = '重试刷新';
+          if (dlg.isActive() && document.activeElement === $('h3', dlg)) initialFocus();
+        }
+      };
+    };
     document.body.appendChild(dlg);
+    activeDialog = dlg;
+    document.body.classList.add('dialog-open');
+    document.addEventListener('focusin', containFocus);
     dlg.showModal();
-    if (onlyClose) $('#dlgOk', dlg).onclick = function () { dlg.close(); dlg.remove(); };
-    else $('#dlgCancel', dlg).onclick = function () { dlg.close(); dlg.remove(); };
-    dlg.addEventListener('close', function () { setTimeout(function () { dlg.remove(); }, 0); });
+    initialFocus();
     return dlg;
+  }
+
+  function confirmAction(title, description, label, path, payload, success) {
+    var dlg = mkDialog(title, '<p class="body-m" id="confirmDescription">' + esc(description) + '</p>', label,
+      { danger: true, initial: '#dlgCancel' });
+    dlg.setAttribute('aria-describedby', 'confirmDescription');
+    dlg.setAction(async function (ctx) { await api(path, payload); await ctx.finish(success); });
   }
 
   try {
@@ -3509,7 +3775,7 @@ function renderAdminPage() {
     '<title>LLM Gateway 控制台</title>\n' +
     '<link rel="icon" href="' + FAVICON + '">\n' +
     '<style>' + UI_CSS + '</style>\n' +
-    '</head>\n<body>\n<div id="root"></div>\n<div id="snack" role="status" aria-live="polite"></div>\n' +
+    '</head>\n<body>\n<div id="root"></div>\n<div id="snack" role="status" aria-live="polite" aria-atomic="true"></div>\n' +
     // wrangler 的 esbuild 会往函数体注入 __name() 注解；函数经 toString() 内联进
     // 浏览器后拿不到模块作用域里的那个 helper。Pages 产物（build.mjs）没有这一层，
     // 垫片在这里是空操作，两种部署都安全。

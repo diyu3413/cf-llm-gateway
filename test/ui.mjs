@@ -1,6 +1,6 @@
-// 环境里没有无头浏览器，所以用一个最小 DOM 桩把后台前端跑一遍：
-// 逐个标签页触发渲染，把生成的 HTML 抓出来做标签配对校验。
-// 目的是挡住"某个视图少个 </div> 导致整页塌掉"这类只在浏览器里才暴露的问题。
+// Admin renders every tab and overlay in a stateful DOM stub, checking markup,
+// keyboard/focus contracts, stale async responses and deterministic toast timers.
+// The stub deliberately does not claim to verify real layout, top-layer painting or touch.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -39,93 +39,147 @@ function checkBalance(html) {
   return null;
 }
 
-// ---------- 最小 DOM ----------
+// ---------- Stateful DOM stub (no layout/browser claims) ----------
 
 const captured = [];
 const themeState = { theme: 'light' };
-
-function makeEl(tag) {
+const decode = (s) => String(s).replace(/&(amp|lt|gt|quot|#39|#10);/g, (_, c) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'", '#10': '\n' })[c]);
+function listeners(target) {
+  target._events = new Map();
+  target.addEventListener = (name, fn) => {
+    if (!target._events.has(name)) target._events.set(name, new Set());
+    target._events.get(name).add(fn);
+  };
+  target.removeEventListener = (name, fn) => target._events.get(name)?.delete(fn);
+  target.dispatch = (name, details = {}) => {
+    const event = { target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {}, ...details };
+    for (const fn of [...(target._events.get(name) || [])]) fn(event);
+    return event;
+  };
+}
+function simpleMatches(el, selector) {
+  const attrs = [...selector.matchAll(/\[([^\]=]+)(?:="?([^\]"\s]+)"?)?\]/g)];
+  if (attrs.some(([, name, value]) => !el.attrs.has(name) || (value !== undefined && el.getAttribute(name) !== value))) return false;
+  selector = selector.replace(/\[[^\]]+\]/g, '');
+  const id = selector.match(/#([\w-]+)/)?.[1];
+  if (id && el.id !== id) return false;
+  const classes = [...selector.matchAll(/\.([\w-]+)/g)].map((m) => m[1]);
+  if (classes.some((c) => !el.classList.contains(c))) return false;
+  const tag = selector.match(/^[a-z][\w-]*/i)?.[0];
+  return !tag || el.tagName.toLowerCase() === tag.toLowerCase();
+}
+function matches(el, selector) {
+  return selector.split(',').some((choice) => {
+    const parts = choice.trim().split(/\s+/);
+    if (!simpleMatches(el, parts.pop())) return false;
+    let parent = el.parentNode;
+    while (parts.length) {
+      const part = parts.pop();
+      while (parent && !simpleMatches(parent, part)) parent = parent.parentNode;
+      if (!parent) return false;
+      parent = parent.parentNode;
+    }
+    return true;
+  });
+}
+function makeEl(tag = 'div') {
   const e = {
-    tagName: (tag || 'div').toUpperCase(),
-    _html: '',
-    id: '',
-    dataset: {},
-    style: {},
-    value: '',
-    textContent: '',
-    checked: false,
-    disabled: false,
-    type: 'text',
+    tagName: tag.toUpperCase(), children: [], parentNode: null, attrs: new Map(),
+    _html: '', id: '', dataset: {}, style: {}, value: '', textContent: '', checked: false,
+    disabled: false, hidden: false, inert: false, type: tag === 'button' ? 'submit' : 'text', tabIndex: /^(button|input|select|textarea|a)$/.test(tag) ? 0 : -1,
     classList: {
       _s: new Set(),
       add(...c) { c.forEach((x) => this._s.add(x)); },
       remove(...c) { c.forEach((x) => this._s.delete(x)); },
       contains(c) { return this._s.has(c); },
+      toggle(c, force) { if (force === undefined) force = !this.contains(c); force ? this.add(c) : this.remove(c); return force; },
     },
     offsetWidth: 1,
-    setAttribute() {},
-    getAttribute() { return null; },
-    focus() {},
-    remove() {},
-    click() {},
-    showModal() {},
-    close() {},
-    addEventListener() {},
-    appendChild() {},
-    querySelector() { return makeEl(); },
-    querySelectorAll(sel) { return fakeList(sel); },
+    setAttribute(name, value) {
+      this.attrs.set(name, String(value));
+      if (name === 'id') this.id = String(value);
+      if (name === 'class') this.classList._s = new Set(String(value).split(/\s+/));
+      if (name.startsWith('data-')) this.dataset[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(value);
+      if (['type', 'value'].includes(name)) this[name] = decode(value);
+      if (name === 'style' && /display\s*:\s*none/.test(value)) this.style.display = 'none';
+      if (name === 'tabindex') this.tabIndex = Number(value);
+      if (['checked', 'disabled', 'hidden'].includes(name)) this[name] = true;
+    },
+    getAttribute(name) { return this.attrs.get(name) ?? null; },
+    removeAttribute(name) { this.attrs.delete(name); },
+    getClientRects() { for (let n = this; n; n = n.parentNode) if (n.hidden || n.style.display === 'none') return []; return this.isConnected ? [{}] : []; },
+    contains(child) { for (let n = child; n; n = n.parentNode) if (n === this) return true; return false; },
+    focus() { document.activeElement = this; document.dispatch('focusin', { target: this }); },
+    select() { this.focus(); },
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter((x) => x !== this); this.parentNode = null; },
+    click() { if (!this.disabled) { this.focus(); return this.onclick?.call(this); } },
+    showModal() { this.open = true; this.attrs.set('open', ''); },
+    close() { this.open = false; this.attrs.delete('open'); this.dispatch('close'); },
+    appendChild(child) { child.remove(); child.parentNode = this; this.children.push(child); return child; },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    querySelectorAll(sel) { const found = []; const walk = (node) => { for (const child of node.children) { if (matches(child, sel)) found.push(child); walk(child); } }; walk(this); return found; },
   };
+  listeners(e);
+  Object.defineProperty(e, 'isConnected', { get() { return this === document.body || Boolean(this.parentNode?.isConnected); } });
+  Object.defineProperty(e, 'className', { get() { return [...this.classList._s].join(' '); }, set(v) { this.setAttribute('class', v); } });
   Object.defineProperty(e, 'innerHTML', {
     get() { return this._html; },
-    set(v) { this._html = String(v); captured.push(String(v)); },
+    set(v) {
+      this._html = String(v); captured.push(String(v));
+      this.children.forEach((child) => { child.parentNode = null; }); this.children = [];
+      const stack = [this];
+      for (const token of String(v).matchAll(/<\/?([a-zA-Z][\w-]*)\b([^>]*?)>|([^<]+)/g)) {
+        if (token[3]) { stack[stack.length - 1].textContent += decode(token[3]); continue; }
+        const [, name, attrs] = token;
+        if (token[0].startsWith('</')) { if (stack.length > 1) stack.pop(); continue; }
+        const child = makeEl(name.toLowerCase());
+        for (const a of attrs.matchAll(/([^\s=]+)(?:="([^"]*)")?/g)) child.setAttribute(a[1], decode(a[2] || ''));
+        stack[stack.length - 1].appendChild(child);
+        if (name === 'option') {
+          const select = stack[stack.length - 1];
+          if (!select.value || child.attrs.has('selected')) select.value = child.value;
+        }
+        if (!VOID.has(name.toLowerCase()) && !attrs.endsWith('/')) stack.push(child);
+      }
+    },
   });
   return e;
 }
 
-// 只有导航按钮需要"能被点到"。必须记忆化：bindShell 绑事件和测试里取按钮
-// 得拿到同一批对象，否则 onclick 绑了个寂寞。
-const listCache = new Map();
-function fakeList(sel) {
-  if (sel && sel.indexOf('.navitem[data-tab]') >= 0) {
-    if (!listCache.has('nav')) {
-      listCache.set('nav', ['overview', 'providers', 'models', 'keys', 'usage', 'settings', 'edge'].map((id) => {
-        const b = makeEl('button');
-        b.dataset.tab = id;
-        return b;
-      }));
-    }
-    return listCache.get('nav');
-  }
-  return [];
-}
-
-const singletons = new Map();
-function pick(sel) {
-  if (!singletons.has(sel)) singletons.set(sel, makeEl());
-  return singletons.get(sel);
-}
-
 globalThis.document = {
   documentElement: { dataset: themeState },
-  body: makeEl('body'),
-  querySelector: pick,
-  querySelectorAll: fakeList,
-  createElement: (t) => makeEl(t),
-  addEventListener() {},
+  body: makeEl('body'), activeElement: null,
+  querySelector(sel) { return this.body.querySelector(sel); },
+  querySelectorAll(sel) { return this.body.querySelectorAll(sel); },
+  createElement: (t) => makeEl(t), execCommand: () => true,
 };
+listeners(document);
+const root = makeEl(); root.setAttribute('id', 'root'); document.body.appendChild(root);
+const snack = makeEl(); snack.setAttribute('id', 'snack'); document.body.appendChild(snack);
+const pick = (sel) => document.querySelector(sel);
 globalThis.location = { origin: 'https://gw.example.com', hostname: 'gw.example.com' };
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 if (!globalThis.navigator) globalThis.navigator = {};
-if (!globalThis.navigator.clipboard) {
-  try { Object.defineProperty(globalThis.navigator, 'clipboard', { value: { writeText: async () => {} }, configurable: true }); }
-  catch { /* Node 自带 navigator 只读，测试里用不到剪贴板 */ }
-}
-globalThis.matchMedia = () => ({ matches: false });
+Object.defineProperty(globalThis.navigator, 'clipboard', { value: { writeText: async () => {} }, configurable: true });
+let mobile = false, reduced = false;
+const mediaEvents = new Set();
+globalThis.matchMedia = (q) => ({
+  get matches() { return q.includes('max-width') ? mobile : q.includes('reduced-motion') ? reduced : false; },
+  addEventListener(name, fn) { mediaEvents.add(fn); },
+});
 globalThis.window = { matchMedia: globalThis.matchMedia, localStorage: globalThis.localStorage };
-globalThis.confirm = () => false;
-globalThis.Blob = globalThis.Blob || class {};
+globalThis.confirm = globalThis.alert = () => { throw new Error('Native browser prompt must not be called'); };
 globalThis.URL.createObjectURL = () => 'blob:x';
 globalThis.URL.revokeObjectURL = () => {};
+
+// Deterministic timer checks; async settling uses microtasks, not these UI timers.
+const nativeSetTimeout = globalThis.setTimeout;
+const timers = new Map();
+let nextTimer = 1;
+globalThis.setTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id; };
+globalThis.clearTimeout = (id) => timers.delete(id);
+const fireTimer = (id) => { const timer = timers.get(id); timers.delete(id); timer?.fn(); };
+const settle = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
 
 // ---------- 假后端 ----------
 
@@ -161,16 +215,26 @@ const STATE = {
   defaults: {},
 };
 
-globalThis.fetch = async (url) => {
+const calls = [];
+const responders = new Map();
+globalThis.fetch = async (url, options = {}) => {
   const u = String(url);
-  if (u.includes('/admin/api/session')) return jsonRes({ authed: true, hasPassword: true });
-  if (u.includes('/admin/api/state')) return jsonRes(STATE);
+  const path = u.split('/admin/api/')[1];
+  if (path) {
+    calls.push({ path, body: options.body ? JSON.parse(options.body) : undefined });
+    if (responders.has(path)) return responders.get(path)(options);
+  }
+  if (path === 'session') return jsonRes({ authed: true, hasPassword: true });
+  if (path === 'state') return jsonRes(STATE);
+  if (path === 'keys/create') return jsonRes({ key: 'sk-gw-one-time-secret' });
+  if (path === 'providers/discover') return jsonRes({ ok: true, count: 1, models: [{ id: 'new-model', kind: 'chat', caps: {} }] });
   if (u.includes('/cdn-cgi/trace')) return new Response('colo=HKG\nip=1.2.3.4\nloc=HK\nhttp=http/2\n');
   return jsonRes({ ok: true });
 };
-function jsonRes(o) {
-  return new Response(JSON.stringify(o), { status: 200, headers: { 'content-type': 'application/json' } });
+function jsonRes(o, status = 200) {
+  return new Response(JSON.stringify(o), { status, headers: { 'content-type': 'application/json' } });
 }
+const defer = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { promise, resolve }; };
 
 // ---------- 跑起来 ----------
 
@@ -179,9 +243,8 @@ const body = src.replace(/^export function uiApp\(\)\s*\{/m, '(function uiApp(){
 const uiApp = new Function('return (\n' + body + '\n);')();
 
 console.log('\n[1] 启动与登录页');
-const root = pick('#root');
 uiApp();
-await new Promise((r) => setTimeout(r, 20));
+await settle();
 ok('渲染出了内容', captured.length > 0);
 
 const shellHtml = captured.find((h) => h.includes('class="topbar"'));
@@ -204,9 +267,9 @@ for (const btn of navButtons) {
   captured.length = 0;
   // 重新触发一次 bindShell 绑定：直接调用 render 路径
   const before = captured.length;
-  try { btn.onclick && btn.onclick(); } catch (e) { /* 部分交互在桩环境下不可用 */ }
-  await new Promise((r) => setTimeout(r, 5));
-  const paneHtml = captured.filter((h) => !h.includes('class="topbar"')).pop() || '';
+  try { pick('[data-tab="' + btn.dataset.tab + '"]').click(); } catch (e) { ok(btn.dataset.tab + ' rendering did not throw', false, e.message); }
+  await settle();
+  const paneHtml = pick('#pane')?.innerHTML || '';
   seen[btn.dataset.tab] = paneHtml;
 }
 
@@ -228,6 +291,202 @@ ok('设置页显示伪装域名状态', (seen.settings || '').includes('首页�
 ok('设置页有用量开关', (seen.settings || '').includes('trackUsage'));
 ok('列表项里的 chip 不会被挤成竖排（有 grow 容器兜底）', (seen.providers || '').includes('class="grow"'));
 
+console.log('\n[4] Dialog accessibility, keyboard and lifecycle');
+const goTab = (tab) => pick('[data-tab="' + tab + '"]').click();
+const dialog = () => pick('dialog[open]');
+const countCalls = (path) => calls.filter((c) => c.path === path).length;
+function assertDialog(name, dlg) {
+  ok(name + ' markup balances', !checkBalance(dlg.innerHTML), checkBalance(dlg.innerHTML));
+  ok(name + ' is a root-level native modal with an accessible name', dlg.parentNode === document.body && dlg.open && Boolean(dlg.getAttribute('aria-labelledby')));
+  ok(name + ' has close button, scroll body and live feedback', Boolean(dlg.querySelector('#dlgClose') && dlg.querySelector('.dlgBody') && dlg.querySelector('[aria-live="polite"]')));
+}
+
+goTab('providers');
+const add = pick('#addProv'); add.click();
+let dlg = dialog(); assertDialog('Provider editor', dlg);
+ok('Provider editor focuses preset field', document.activeElement === dlg.querySelector('#pType'));
+const last = dlg.querySelector('#dlgOk'), first = dlg.querySelector('#dlgClose');
+last.focus(); const forward = dlg.dispatch('keydown', { key: 'Tab' });
+ok('Dialog Tab wraps last to first', forward.defaultPrevented && document.activeElement === first);
+first.focus(); const backward = dlg.dispatch('keydown', { key: 'Tab', shiftKey: true });
+ok('Dialog Shift+Tab wraps first to last', backward.defaultPrevented && document.activeElement === last);
+add.focus(); ok('Programmatic outside focus is contained', dlg.contains(document.activeElement));
+dlg.dispatch('keydown', { key: 'Escape' });
+ok('Escape removes modal and restores trigger focus', !dialog() && !dlg.isConnected && document.activeElement === add && !document.body.classList.contains('dialog-open'));
+ok('Dialog listeners are cleaned up', document._events.get('focusin')?.size === 0);
+
+for (const [tab, trigger, path, title] of [
+  ['providers', '[data-del="p1"]', 'providers/delete', 'Provider delete'],
+  ['models', '[data-del="m1"]', 'models/delete', 'Model delete'],
+  ['keys', '[data-del="k1"]', 'keys/delete', 'Key delete'],
+  ['usage', '#resetUsage', 'usage/reset', 'Usage reset'],
+]) {
+  goTab(tab); const btn = pick(trigger); const before = countCalls(path); btn.click();
+  dlg = dialog(); assertDialog(title, dlg);
+  ok(title + ' starts at non-destructive Cancel and has warning semantics', document.activeElement === dlg.querySelector('#dlgCancel') && Boolean(dlg.getAttribute('aria-describedby')) && dlg.querySelector('#dlgOk').classList.contains('danger'));
+  dlg.querySelector('#dlgCancel').click();
+  ok(title + ' Cancel never sends mutation and returns focus', countCalls(path) === before && document.activeElement === btn && !dialog());
+  btn.click(); const saved = dialog(); await saved.querySelector('#dlgOk').click(); await settle();
+  ok(title + ' confirm submits once and closes', countCalls(path) === before + 1 && !dialog());
+}
+
+goTab('usage'); pick('[data-detail="k1"]').click(); dlg = dialog(); assertDialog('Usage details', dlg);
+ok('Read-only details focus heading and omit redundant Cancel', document.activeElement === dlg.querySelector('h3') && !dlg.querySelector('#dlgCancel'));
+dlg.querySelector('#dlgOk').click(); ok('Read-only Close dismisses', !dialog());
+
+goTab('models'); pick('[data-edit="m1"]').click(); dlg = dialog(); assertDialog('Model editor', dlg);
+ok('Model editor initial focus uses alias input', document.activeElement === dlg.querySelector('#mAlias'));
+const failure = () => jsonRes({ error: { message: '保存失败 <retry>' } }, 500);
+responders.set('models/save', failure);
+await dlg.querySelector('#dlgOk').click(); await settle();
+ok('Save failure stays visible inside modal and re-enables action', dialog() === dlg && dlg.querySelector('#dlgStatus').textContent.includes('保存失败') && !dlg.querySelector('#dlgOk').disabled && dlg.querySelector('#dlgStatus').classList.contains('error'));
+ok('Modal feedback does not use hidden root snackbar', !snack.classList.contains('on'));
+responders.delete('models/save'); dlg.querySelector('#dlgClose').click();
+
+goTab('providers'); pick('#addProv').click(); dlg = dialog();
+const pendingSave = defer(); responders.set('providers/save', () => pendingSave.promise);
+const submit = dlg.querySelector('#dlgOk').click();
+await dlg.querySelector('#dlgOk').onclick();
+ok('Async modal suppresses duplicate submit and retains close control', countCalls('providers/save') === 1 && dlg.querySelector('#dlgOk').disabled && !dlg.querySelector('#dlgClose').disabled);
+dlg.querySelector('#dlgClose').click();
+const oldHtml = pick('#pane').innerHTML; pendingSave.resolve(jsonRes({ ok: true })); await submit; await settle();
+ok('Closing a pending save prevents late repaint or success toast', !dialog() && pick('#pane').innerHTML === oldHtml && !snack.classList.contains('on'));
+responders.delete('providers/save');
+
+pick('#addProv').click(); dlg = dialog();
+responders.set('state', () => jsonRes({ error: { message: 'state unavailable' } }, 500));
+await dlg.querySelector('#dlgOk').click();
+const saveCount = countCalls('providers/save');
+ok('Successful mutation plus failed refresh offers safe refresh-only retry', dlg.querySelector('#dlgOk').textContent === '重试刷新' && dlg.querySelector('#dlgStatus').textContent.includes('操作已完成'));
+responders.delete('state'); await dlg.querySelector('#dlgOk').click(); await settle();
+ok('Refresh retry never repeats mutation', countCalls('providers/save') === saveCount && !dialog());
+
+goTab('providers');
+const pendingDiscovery = defer(); responders.set('providers/discover', () => pendingDiscovery.promise);
+pick('[data-discover="p1"]').click(); const abandoned = dialog(); abandoned.querySelector('#dlgClose').click();
+pick('#addProv').click(); const replacement = dialog(); const abandonedHtml = abandoned.innerHTML;
+pendingDiscovery.resolve(jsonRes({ ok: true, count: 1, models: [{ id: 'late-model', kind: 'chat', caps: {} }] })); await settle();
+ok('Late discovery cannot modify a closed or replacement dialog', !abandoned.isConnected && abandoned.innerHTML === abandonedHtml && dialog() === replacement && !replacement.innerHTML.includes('late-model'));
+replacement.dismiss(); responders.delete('providers/discover');
+pick('[data-discover="p1"]').click(); await settle(); dlg = dialog(); assertDialog('Discovery', dlg);
+dlg.querySelector('#manual').value = 'new-model, manual-model';
+const cb = dlg.querySelector('[data-mid="new-model"]'); cb.checked = true; cb.onchange();
+await dlg.querySelector('#dlgOk').click(); await settle();
+const added = calls.filter((c) => c.path === 'models/add').at(-1)?.body;
+ok('Discovery supports keyboard checkbox plus deduplicated manual entries', added?.models.length === 2 && added.models[0].id === 'new-model');
+responders.set('providers/discover', () => jsonRes({ ok: false, message: 'upstream unavailable' }));
+goTab('providers'); pick('[data-discover="p1"]').click(); await settle(); dlg = dialog();
+await dlg.querySelector('#dlgOk').click();
+ok('Failed discovery manual fallback validates inside dialog', dlg.querySelector('#dlgStatus').textContent.includes('至少一个模型'));
+dlg.querySelector('#manual').value = 'fallback-model'; await dlg.querySelector('#dlgOk').click();
+ok('Failed discovery manual fallback saves successfully', !dialog()); responders.delete('providers/discover');
+
+goTab('settings'); pick('#impBtn').click(); dlg = dialog(); assertDialog('Configuration import', dlg);
+ok('Import focuses textarea and styles destructive action', document.activeElement === dlg.querySelector('#impText') && dlg.querySelector('#dlgOk').classList.contains('danger'));
+dlg.querySelector('#impText').value = '{invalid'; await dlg.querySelector('#dlgOk').click();
+ok('Invalid import never calls API and reports inline', countCalls('import') === 0 && dlg.querySelector('#dlgStatus').textContent.includes('JSON'));
+dlg.querySelector('#impText').value = '{}'; await dlg.querySelector('#dlgOk').click(); ok('Valid import closes', !dialog() && countCalls('import') === 1);
+
+goTab('keys'); pick('#newKey').click(); dlg = dialog(); assertDialog('Key creation', dlg);
+await dlg.querySelector('#dlgOk').click(); ok('Key name validation stays in dialog', dlg.querySelector('#dlgStatus').textContent.includes('备注'));
+const pendingKey = defer(); responders.set('keys/create', () => pendingKey.promise);
+dlg.querySelector('#kName').value = 'test client'; const keySubmit = dlg.querySelector('#dlgOk').click();
+dlg.dispatch('keydown', { key: 'Escape' });
+ok('Pending key creation Escape closes and returns focus to heading fallback', !dialog() && document.activeElement === pick('#pane h2'));
+responders.set('state', () => jsonRes({ error: { message: 'list unavailable' } }, 500));
+pendingKey.resolve(jsonRes({ key: 'sk-gw-one-time-secret' })); await keySubmit; await settle();
+ok('Late key creation never opens a ghost modal and retains explicit reveal control', !dialog() && Boolean(pick('#revealKey')));
+pick('#revealKey').click(); const secretDialog = dialog(); assertDialog('One-time key reveal', secretDialog);
+ok('One-time key is not lost when state refresh fails', secretDialog.innerHTML.includes('sk-gw-one-time-secret'));
+await secretDialog.querySelector('#kCopy').click(); await settle();
+ok('Key copy feedback is visible in modal', secretDialog.querySelector('#dlgStatus').textContent === '已复制');
+navigator.clipboard.writeText = async () => { throw new Error('clipboard unavailable'); };
+await secretDialog.querySelector('#kCopy').click(); await settle();
+ok('Clipboard fallback stays in modal and restores keyboard focus', secretDialog.querySelector('#dlgStatus').textContent === '已复制' && document.activeElement === secretDialog.querySelector('#kCopy'));
+navigator.clipboard.writeText = async () => {};
+responders.delete('state'); responders.delete('keys/create'); secretDialog.querySelector('#dlgOk').click();
+ok('Key reveal close removes secret and focuses creation button', !dialog() && !document.body.innerHTML.includes('sk-gw-one-time-secret') && document.activeElement === pick('#newKey'));
+const pendingAway = defer(); responders.set('keys/create', () => pendingAway.promise);
+pick('#newKey').click(); dlg = dialog(); dlg.querySelector('#kName').value = 'away client';
+const awaySubmit = dlg.querySelector('#dlgOk').click(); dlg.querySelector('#dlgClose').click(); goTab('settings');
+const settingsWhileAway = pick('#pane'); pendingAway.resolve(jsonRes({ key: 'sk-gw-away-secret' })); await awaySubmit; await settle();
+ok('Late key after navigation retains secret without repaint or focus steal', !dialog() && pick('#pane') === settingsWhileAway);
+goTab('keys'); pick('#revealKey').click(); dlg = dialog();
+ok('Returning to Keys can explicitly reveal late one-time key', dlg.innerHTML.includes('sk-gw-away-secret'));
+dlg.dispatch('keydown', { key: 'Escape' });
+ok('Reveal Escape hides but preserves unsaved key for explicit reopen', !dialog() && Boolean(pick('#revealKey')));
+pick('#revealKey').click(); dialog().querySelector('#dlgOk').click(); responders.delete('keys/create');
+const pendingOther = defer(); responders.set('keys/create', () => pendingOther.promise);
+pick('#newKey').click(); dlg = dialog(); dlg.querySelector('#kName').value = 'other dialog';
+const otherSubmit = dlg.querySelector('#dlgOk').click(); dlg.querySelector('#dlgClose').click();
+goTab('settings'); pick('#impBtn').click(); const unrelated = dialog();
+responders.set('state', () => jsonRes({ error: { message: 'list unavailable' } }, 500));
+pendingOther.resolve(jsonRes({ key: 'sk-gw-other-secret' })); await otherSubmit; await settle();
+ok('Late key refresh error never enters an unrelated dialog', dialog() === unrelated && unrelated.querySelector('#dlgStatus').textContent === '');
+unrelated.dismiss(); responders.delete('state'); responders.delete('keys/create');
+goTab('keys'); pick('#revealKey').click(); dialog().querySelector('#dlgOk').click();
+
+goTab('settings'); const pendingSettings = defer(); responders.set('settings/save', () => pendingSettings.promise);
+const setSubmit = pick('#saveSet').click(); goTab('overview'); const overviewPane = pick('#pane');
+pendingSettings.resolve(jsonRes({ ok: true })); await setSubmit; await settle();
+ok('Delayed Settings save cannot replace new tab or announce stale success', pick('#pane') === overviewPane && pick('[aria-selected="true"]').dataset.tab === 'overview' && !snack.classList.contains('on'));
+responders.delete('settings/save');
+
+goTab('providers'); pick('#addProv').click(); dlg = dialog();
+responders.set('providers/save', () => jsonRes({ error: { message: 'expired' } }, 401));
+await dlg.querySelector('#dlgOk').click(); await settle();
+ok('Session expiry destroys modal, unlocks page and focuses login', !dialog() && Boolean(pick('#pw')) && !document.body.classList.contains('dialog-open') && document.activeElement === pick('#pw'));
+responders.delete('providers/save'); await pick('#loginBtn').click(); await settle();
+
+console.log('\n[5] Drawer, snackbar and motion consistency');
+goTab('settings');
+const pendingBackground = defer(); responders.set('settings/save', () => pendingBackground.promise);
+const backgroundSubmit = pick('#saveSet').click(); pick('#impBtn').click(); const keptDialog = dialog();
+pendingBackground.resolve(jsonRes({ ok: true })); await backgroundSubmit; await settle();
+ok('A background Settings action cannot dismiss a subsequently opened dialog', dialog() === keptDialog && keptDialog.isConnected);
+keptDialog.dismiss(); responders.delete('settings/save');
+mobile = true; for (const fn of mediaEvents) fn(); goTab('overview');
+ok('Hidden mobile navigation is inert', pick('#rail').inert);
+pick('#menuBtn').click();
+ok('Mobile drawer opens with background inert and focus inside', document.body.classList.contains('nav-open') && pick('main').inert && document.activeElement === pick('#navClose'));
+pick('#themeBtn').click(); ok('Theme toggle preserves keyboard focus and exposes selected state', document.activeElement === pick('#themeBtn') && pick('#themeBtn').getAttribute('aria-pressed') === 'true');
+const theme = pick('#themeBtn'); theme.focus(); document.dispatch('keydown', { key: 'Tab' });
+ok('Mobile drawer Tab wraps', document.activeElement === pick('#navClose'));
+document.dispatch('keydown', { key: 'Escape' });
+ok('Drawer Escape closes and restores menu focus', !document.body.classList.contains('nav-open') && document.activeElement === pick('#menuBtn') && !pick('main').inert);
+pick('#menuBtn').click(); mobile = false; for (const fn of mediaEvents) fn();
+ok('Breakpoint resets drawer and makes desktop navigation interactive', !document.body.classList.contains('nav-open') && !pick('#rail').inert);
+
+pick('[data-copy]').click(); await settle();
+ok('Snackbar contains dismiss button and safe message text', snack.classList.contains('on') && Boolean(snack.querySelector('button[aria-label="关闭提示"]')) && snack.querySelector('.snackMessage').textContent === '已复制');
+ok('Snackbar default duration aligns at six seconds', timers.get(snack._t)?.ms === 6000);
+const oldTimer = snack._t; const obsoleteHide = timers.get(oldTimer).fn;
+pick('[data-copy]').click(); await settle(); obsoleteHide();
+ok('An obsolete snackbar timer cannot hide newer toast', snack.classList.contains('on'));
+const currentTimer = snack._t; snack.onfocusin(); ok('Snackbar timeout pauses while focused', !timers.has(currentTimer));
+const snackClose = snack.querySelector('button'); snackClose.focus();
+pick('[data-copy]').onclick(); await settle();
+ok('New snackbar feedback preserves focused dismiss control', snack.querySelector('button') === snackClose && document.activeElement === snackClose && !timers.has(snack._t));
+snack.onfocusout(); snack.querySelector('button').click(); ok('Snackbar can be dismissed by keyboard button', !snack.classList.contains('on') && snack.innerHTML === '');
+pick('[data-copy]').click(); await settle(); window.getComputedStyle = () => ({ getPropertyValue: () => '.4s' });
+fireTimer(snack._t); ok('Snackbar cleanup duration reads CSS motion token', timers.get(snack._clear)?.ms === 400); fireTimer(snack._clear); delete window.getComputedStyle;
+pick('[data-copy]').click(); await settle(); reduced = true; fireTimer(snack._t);
+ok('Reduced motion clears snackbar without animation delay', timers.get(snack._clear)?.ms === 0); fireTimer(snack._clear); reduced = false;
+ok('Snackbar cleared after dismissal', snack.innerHTML === '');
+
+const css = readFileSync(join(here, '../src/ui/css.js'), 'utf8');
+const htmlSrc = readFileSync(join(here, '../src/ui/html.js'), 'utf8');
+ok('Admin has no native alert, confirm or prompt calls', !/\b(?:alert|confirm|prompt)\s*\(/.test(src));
+ok('Reduced motion disables all animations and transitions, including delays', /prefers-reduced-motion:reduce[\s\S]*?animation:none!important;transition:none!important;scroll-behavior:auto!important/.test(css));
+ok('Dialog uses dynamic viewport height and separate scrolling body', css.includes('100dvh') && css.includes('.dlgBody{min-height:0;overflow:auto'));
+ok('Dialog animation is subtle and token-based', css.includes('translateY(8px) scale(.98)') && css.includes('dlgIn var(--dur-m)'));
+ok('Button press transitions use existing short-duration token', !css.includes('transform 90ms') && css.includes('transform var(--dur-s)'));
+ok('Disabled icons never retain a pressed transform', css.includes('button.icon:disabled{opacity:.38;cursor:not-allowed;transform:none}'));
+ok('Dialog heading removes default block margins', css.includes('.dlgHead h3{flex:1;min-width:0;padding-top:6px;margin:0}'));
+ok('Snackbar has atomic live semantics', htmlSrc.includes('role="status" aria-live="polite" aria-atomic="true"'));
+ok('All modal focus listeners removed after tests', document._events.get('focusin')?.size === 0);
+
 writeFileSync('/tmp/ui-panes.json', JSON.stringify(seen, null, 2));
-console.log('\n' + (fail ? '❌' : '✅') + ' 通过 ' + pass + ' 项，失败 ' + fail + ' 项\n');
+globalThis.setTimeout = nativeSetTimeout;
+console.log('\nPassed ' + pass + ', failed ' + fail + '\n');
 process.exit(fail ? 1 : 0);

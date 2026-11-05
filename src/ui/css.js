@@ -23,19 +23,19 @@ body{
   overflow-wrap:anywhere;
   transition:background-color var(--dur-m) var(--ease-std),color var(--dur-m) var(--ease-std);
 }
-body.nav-open{overflow:hidden}
+body.nav-open,body.dialog-open{overflow:hidden}
 :focus-visible{outline:3px solid var(--md-sys-color-primary);outline-offset:2px;border-radius:var(--md-shape-xs)}
 svg.i{width:22px;height:22px;display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:0 0 auto}
 svg.i.sm{width:18px;height:18px;stroke-width:2}
 
 /* ---------- 动效关键帧 ---------- */
-@keyframes fadeUp{from{opacity:0;transform:translateY(14px)}to{opacity:1;transform:none}}
+@keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
-@keyframes dlgIn{from{opacity:0;transform:translateY(28px) scale(.94)}to{opacity:1;transform:none}}
+@keyframes dlgIn{from{opacity:0;transform:translateY(8px) scale(.98)}to{opacity:1;transform:none}}
 @keyframes spin{to{transform:rotate(360deg)}}
-@keyframes popIn{from{opacity:0;transform:scale(.9)}to{opacity:1;transform:none}}
+@keyframes popIn{from{opacity:0;transform:scale(.98)}to{opacity:1;transform:none}}
 @media (prefers-reduced-motion:reduce){
-  *,*::before,*::after{animation-duration:.001ms!important;animation-iteration-count:1!important;transition-duration:.001ms!important;scroll-behavior:auto!important}
+  *,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}
 }
 
 /* ---------- 排版 M3 type scale ---------- */
@@ -92,6 +92,7 @@ svg.i.sm{width:18px;height:18px;stroke-width:2}
   content:"";position:absolute;inset:0;background:currentColor;opacity:0;
   transition:opacity var(--dur-s) var(--ease-std);
 }
+.navitem:focus-visible .pill::after{opacity:var(--md-state-press)}
 .navitem:hover .pill::after{opacity:var(--md-state-hover)}
 .navitem:active .pill::after{opacity:var(--md-state-press)}
 .navitem[aria-selected=true] .pill{background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
@@ -139,14 +140,15 @@ button.btn{
   min-height:40px;padding:0 24px;border-radius:var(--md-shape-full);display:inline-flex;align-items:center;justify-content:center;gap:8px;
   background:var(--md-sys-color-primary);color:var(--md-sys-color-on-primary);
   position:relative;overflow:hidden;
-  transition:box-shadow var(--dur-m) var(--ease-std),transform 90ms var(--ease-std),background-color var(--dur-m) var(--ease-std);
+  transition:box-shadow var(--dur-m) var(--ease-std),transform var(--dur-s) var(--ease-std),background-color var(--dur-m) var(--ease-std);
 }
 button.btn::after,button.icon::after,a.btn::after{
   content:"";position:absolute;inset:0;background:currentColor;opacity:0;pointer-events:none;
   transition:opacity var(--dur-s) var(--ease-std);
 }
-button.btn:hover::after,button.icon:hover::after{opacity:var(--md-state-hover)}
-button.btn:active::after,button.icon:active::after{opacity:var(--md-state-press)}
+button.btn:focus-visible::after,button.icon:focus-visible::after,a.btn:focus-visible::after{opacity:var(--md-state-press)}
+button.btn:not(:disabled):hover::after,button.icon:not(:disabled):hover::after,a.btn:hover::after{opacity:var(--md-state-hover)}
+button.btn:not(:disabled):active::after,button.icon:not(:disabled):active::after,a.btn:active::after{opacity:var(--md-state-press)}
 button.btn:hover{box-shadow:var(--md-elev-1)}
 button.btn:active{transform:scale(.97)}
 button.btn:disabled{opacity:.38;cursor:not-allowed;box-shadow:none;transform:none}
@@ -166,10 +168,10 @@ button.icon{
   border:0;background:transparent;color:var(--md-sys-color-on-surface-variant);cursor:pointer;
   width:40px;height:40px;min-width:40px;border-radius:var(--md-shape-full);display:grid;place-items:center;
   position:relative;overflow:hidden;
-  transition:background-color var(--dur-m) var(--ease-std),transform 90ms var(--ease-std),color var(--dur-m) var(--ease-std);
+  transition:background-color var(--dur-m) var(--ease-std),transform var(--dur-s) var(--ease-std),color var(--dur-m) var(--ease-std);
 }
 button.icon:active{transform:scale(.92)}
-button.icon:disabled{opacity:.38;cursor:not-allowed}
+button.icon:disabled{opacity:.38;cursor:not-allowed;transform:none}
 button.icon:disabled::after{opacity:0}
 button.icon.spinning svg{animation:spin 900ms linear infinite;transform-origin:50% 50%}
 
@@ -245,14 +247,9 @@ button.icon.spinning svg{animation:spin 900ms linear infinite;transform-origin:5
   animation:fadeUp var(--dur-m) var(--ease-emph-out) both;
   transition:background-color var(--dur-m) var(--ease-std);
 }
-.list>.item:nth-child(1){animation-delay:0ms}
-.list>.item:nth-child(2){animation-delay:35ms}
-.list>.item:nth-child(3){animation-delay:70ms}
-.list>.item:nth-child(4){animation-delay:105ms}
-.list>.item:nth-child(5){animation-delay:140ms}
-.list>.item:nth-child(6){animation-delay:175ms}
-.list>.item:nth-child(7){animation-delay:210ms}
-.list>.item:nth-child(n+8){animation-delay:240ms}
+.list>.item:nth-child(2){animation-delay:20ms}
+.list>.item:nth-child(3){animation-delay:40ms}
+.list>.item:nth-child(n+4){animation-delay:60ms}
 .item .grow{flex:1 1 240px;min-width:0}
 .item .acts{display:flex;gap:4px;align-items:center;margin-left:auto;flex:0 0 auto;flex-wrap:wrap;justify-content:flex-end}
 .item .ellipsis{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -280,16 +277,23 @@ table.md th.r,table.md td.r{text-align:right;font-variant-numeric:tabular-nums}
 table.md tfoot td{font-weight:500;border-top:1px solid var(--md-sys-color-outline);border-bottom:0}
 
 /* ---------- 对话框 ---------- */
-dialog{
+dialog.adminDialog{
   border:0;border-radius:var(--md-shape-xl);padding:24px;max-width:min(560px,calc(100vw - 32px));width:100%;
-  max-height:calc(100vh - 48px);overflow:auto;
+  max-height:calc(100vh - 48px);max-height:calc(100dvh - 48px);overflow:hidden;
   background:var(--md-sys-color-surface-container-high);color:var(--md-sys-color-on-surface);
   box-shadow:var(--md-elev-3);
 }
-dialog[open]{animation:dlgIn var(--dur-l) var(--ease-emph-out) both}
-dialog::backdrop{background:var(--md-sys-color-scrim);animation:fadeIn var(--dur-m) var(--ease-std) both}
-dialog h3{margin:0 0 8px}
-dialog .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:24px;flex-wrap:wrap}
+dialog.adminDialog[open]{display:flex;flex-direction:column;animation:dlgIn var(--dur-m) var(--ease-emph-out) both}
+dialog.adminDialog::backdrop{background:var(--md-sys-color-scrim);animation:fadeIn var(--dur-s) var(--ease-std) both}
+.dlgHead{display:flex;align-items:flex-start;gap:12px;margin-bottom:16px;flex-shrink:0}
+.dlgHead h3{flex:1;min-width:0;padding-top:6px;margin:0}
+.dlgHead .icon{margin:-4px -8px 0 0}
+.dlgBody{min-height:0;overflow:auto;overscroll-behavior:contain;padding:4px;margin:-4px;scrollbar-gutter:stable}
+.dlgBody>p:first-child{margin-top:0}
+.dlgStatus{flex-shrink:0;font-size:13px;line-height:20px;color:var(--md-sys-color-on-surface-variant);margin-top:16px}
+.dlgStatus:empty{display:none}
+.dlgStatus.error{color:var(--md-sys-color-on-error-container);background:var(--md-sys-color-error-container);padding:10px 12px;border-radius:var(--md-shape-s)}
+dialog.adminDialog .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:24px;flex-shrink:0;flex-wrap:wrap}
 .scroll{max-height:46vh;overflow:auto;margin:8px -4px;padding:0 4px}
 
 /* ---------- 提示条 ---------- */
@@ -298,13 +302,15 @@ dialog .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:24px;fl
 #snack{
   position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom,0px));
   transform:translate(-50%,16px);
-  opacity:0;visibility:hidden;pointer-events:none;
+  opacity:0;visibility:hidden;pointer-events:none;display:flex;align-items:center;gap:12px;
   background:var(--md-sys-color-inverse-surface);color:var(--md-sys-color-inverse-on-surface);
   padding:14px 16px;border-radius:var(--md-shape-s);box-shadow:var(--md-elev-3);z-index:99;
   max-width:min(560px,calc(100vw - 32px));
   transition:opacity var(--dur-m) var(--ease-std),transform var(--dur-m) var(--ease-emph-out),visibility var(--dur-m) var(--ease-std);
 }
-#snack.on{opacity:1;visibility:visible;transform:translate(-50%,0)}
+#snack.on{opacity:1;visibility:visible;transform:translate(-50%,0);pointer-events:auto}
+#snack .snackMessage{flex:1;min-width:0}
+#snack .icon{color:var(--md-sys-color-inverse-primary);margin:-6px -4px -6px 0}
 #snack:empty{display:none}
 .banner{
   background:var(--md-sys-color-error-container);color:var(--md-sys-color-on-error-container);
@@ -363,6 +369,7 @@ pre.code{
     content:"";position:absolute;inset:0;border-radius:var(--md-shape-xl);background:currentColor;opacity:0;
     transition:opacity var(--dur-s) var(--ease-std);pointer-events:none;
   }
+  .navitem:focus-visible::after{opacity:var(--md-state-press)}
   .navitem:hover::after{opacity:var(--md-state-hover)}
   .navitem:active::after{opacity:var(--md-state-press)}
   .navitem .pill{width:auto;height:auto;background:none!important;border-radius:0}
@@ -402,12 +409,12 @@ pre.code{
   .stat .n{font-size:26px;line-height:34px}
   button.btn{padding:0 18px}
   button.btn.small{padding:0 14px}
-  dialog{
+  dialog.adminDialog{
     border-radius:var(--md-shape-xl);padding:20px 16px;
-    max-width:calc(100vw - 24px);max-height:calc(100vh - 32px);
+    max-width:calc(100vw - 24px);max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);
   }
-  dialog .actions{margin-top:20px}
-  dialog .actions .btn{flex:1 1 auto}
+  dialog.adminDialog .actions{margin-top:20px}
+  dialog.adminDialog .actions .btn{flex:1 1 auto}
   .scroll{max-height:52vh}
   .login{padding:16px}
   .login .card{padding:24px 20px}

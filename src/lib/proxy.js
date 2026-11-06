@@ -5,7 +5,8 @@ import { buildUpstreamHeaders } from './client-profiles.js';
 import { buildCandidates, providerOf, markFailure, clearFailure, getCooldown } from './chain.js';
 import { jsonResponse, apiError, CORS_HEADERS } from './http.js';
 import { recordUsage, meterBody, estimateTokens, estimateFromCounts } from './usage.js';
-import { hasVisionCapability, extractVisionImages, delegateVision } from './vision.js';
+import { hasVisionCapability, extractVisionImages, delegateVision, VISION_LIMITS } from './vision.js';
+import { normalizeProviderProtocol, chatToResponses, bridgeResponsesResponse } from './responses-bridge.js';
 
 // 内存级统计，仅用于面板展示，不写 KV。
 export const runtimeStats = {
@@ -269,7 +270,8 @@ function streamErrorIn(head) {
 }
 
 async function forwardOnce({ provider, model, path, body, headerTimeoutMs, settings, signal, pinnedVision = false, preserveVisionMessages = false }) {
-  const url = joinUrl(provider.baseUrl, path);
+  const bridge = path === 'chat/completions' && normalizeProviderProtocol(provider.protocol) === 'responses';
+  const url = joinUrl(provider.baseUrl, bridge ? 'responses' : path);
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal) {
@@ -295,13 +297,14 @@ async function forwardOnce({ provider, model, path, body, headerTimeoutMs, setti
           Accept: body.stream ? 'text/event-stream' : 'application/json',
         }),
       // 辅助视觉请求固定使用独立 body，模型覆盖不能删除图片或改成流式/工具调用。
-      body: JSON.stringify(outgoing),
+      body: JSON.stringify(bridge ? chatToResponses(outgoing) : outgoing),
       signal: controller.signal,
     });
     // 收到响应头就解除超时，否则流式回答会被中途掐断。
     settled = true;
     clearTimeout(timer);
-    return { res, release };
+    return { res: bridge ? bridgeResponsesResponse(res, { stream: Boolean(outgoing.stream), model: outgoing.model,
+      maxResponseBytes: pinnedVision ? VISION_LIMITS.responseBytes : Infinity }) : res, release };
   } catch (err) {
     settled = true;
     clearTimeout(timer);

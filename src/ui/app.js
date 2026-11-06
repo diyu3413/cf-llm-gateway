@@ -476,6 +476,7 @@ export function uiApp() {
         '<div class="grow"><div class="title-s">' + esc(p.name) + (p.enabled === false ? ' <span class="chip">已停用</span>' : '') + '</div>' +
         '<div class="body-s muted ellipsis mono">' + esc(p.baseUrl) + '</div>' +
         '<div class="chips" style="margin-top:8px"><span class="chip">' + esc(p.keyMask || '无 key') + '</span>' +
+        '<span class="chip">' + (p.protocol === 'responses' ? 'Responses' : 'Chat Completions') + '</span>' +
         '<span class="chip">鉴权 ' + esc(p.authStyle) + '</span><span class="chip">' + count + ' 个模型已入链</span></div></div>' +
         '<div class="acts">' +
         '<button class="btn tonal small" data-test="' + p.id + '">测试</button>' +
@@ -523,7 +524,11 @@ export function uiApp() {
       (existing ? '编辑提供商' : '添加提供商'),
       '<div class="field"><label for="pType">预设</label><select id="pType">' + opts + '</select><div class="hint" id="pNote"></div></div>' +
       '<div class="field"><label for="pName">显示名称</label><input id="pName" value="' + esc(p.name || '') + '"></div>' +
-      '<div class="field"><label for="pUrl">Base URL（OpenAI 兼容端点，末尾不要带 /chat/completions）</label><input id="pUrl" class="mono" value="' + esc(p.baseUrl || '') + '"></div>' +
+      '<div class="field"><label for="pUrl">Base URL（末尾不要带 /chat/completions 或 /responses）</label><input id="pUrl" class="mono" value="' + esc(p.baseUrl || '') + '"></div>' +
+      '<div class="field"><label for="pProtocol">接口协议</label><select id="pProtocol" aria-describedby="pProtocolHint">' +
+      '<option value="chat"' + (p.protocol !== 'responses' ? ' selected' : '') + '>Chat Completions</option>' +
+      '<option value="responses"' + (p.protocol === 'responses' ? ' selected' : '') + '>Responses</option></select>' +
+      '<div class="hint" id="pProtocolHint">默认 Chat Completions。Responses 自动翻译聊天、工具与图片请求；客户端接口不变。协议跟随提供商，模型无需单独设置。</div></div>' +
       '<div class="field"><label for="pKey">API Key' + (existing ? '（留空表示不修改）' : '') + '</label><input id="pKey" type="password" autocomplete="off" placeholder="' + esc(existing && existing.keyMask ? existing.keyMask : '') + '"></div>' +
       '<div class="field"><label for="pAuth">鉴权方式</label><select id="pAuth">' +
       ['bearer', 'api-key', 'x-api-key', 'custom'].map(function (a) {
@@ -556,6 +561,7 @@ export function uiApp() {
         name: nameIn.value.trim(),
         baseUrl: urlIn.value.trim(),
         apiKey: $('#pKey', dlg).value.trim(),
+        protocol: $('#pProtocol', dlg).value,
         authStyle: authSel.value,
         authHeaderName: $('#pHeadName', dlg).value.trim(),
         authHeaderPrefix: $('#pHeadPrefix', dlg).value.trim(),

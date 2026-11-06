@@ -34,6 +34,7 @@ import { runtimeStats } from '../lib/proxy.js';
 import { timingSafeEqual } from '../lib/crypto.js';
 import { usageSnapshot, resetUsage, flushUsage, maybeFlushUsage } from '../lib/usage.js';
 import { disguiseInfo } from '../lib/disguise.js';
+import { normalizeProviderProtocol, chatToResponses, bridgeResponsesResponse } from '../lib/responses-bridge.js';
 
 export async function handleAdminApi(request, env, ctx, url) {
   if (request.method === 'OPTIONS') return preflight();
@@ -205,6 +206,7 @@ function sanitizeProviderInput(input, existing) {
     name: String(input.name || (preset && preset.name) || '未命名提供商').slice(0, 60),
     type: String(input.type || 'custom'),
     baseUrl: String(input.baseUrl || (preset && preset.baseUrl) || '').trim(),
+    protocol: normalizeProviderProtocol(input.protocol),
     authStyle: input.authStyle || (preset && preset.authStyle) || 'bearer',
     authHeaderName: String(input.authHeaderName || '').trim(),
     authHeaderPrefix: String(input.authHeaderPrefix || '').trim(),
@@ -256,10 +258,11 @@ function resolveProviderForProbe(config, body) {
     if (!p) return null;
     // 面板里改了 key 但还没保存时，允许用草稿值探测。
     const draft = body.provider || {};
+    const protocol = Object.prototype.hasOwnProperty.call(draft, 'protocol') ? normalizeProviderProtocol(draft.protocol) : normalizeProviderProtocol(p.protocol);
     if (typeof draft.apiKey === 'string' && draft.apiKey && !draft.apiKey.includes('****')) {
-      return { ...p, apiKey: draft.apiKey.trim(), baseUrl: draft.baseUrl || p.baseUrl, authStyle: draft.authStyle || p.authStyle };
+      return { ...p, protocol, apiKey: draft.apiKey.trim(), baseUrl: draft.baseUrl || p.baseUrl, authStyle: draft.authStyle || p.authStyle };
     }
-    return p;
+    return { ...p, protocol };
   }
   const draft = body.provider || {};
   const preset = findPreset(draft.type);
@@ -269,6 +272,7 @@ function resolveProviderForProbe(config, body) {
     type: draft.type || 'custom',
     baseUrl: String(draft.baseUrl || (preset && preset.baseUrl) || '').trim(),
     apiKey: String(draft.apiKey || '').trim(),
+    protocol: normalizeProviderProtocol(draft.protocol),
     authStyle: draft.authStyle || (preset && preset.authStyle) || 'bearer',
     authHeaderName: draft.authHeaderName || '',
     authHeaderPrefix: draft.authHeaderPrefix || '',
@@ -295,6 +299,18 @@ async function testProvider(env, config, body) {
   const provider = resolveProviderForProbe(config, body);
   if (!provider) return apiError(404, '提供商不存在。');
   const started = Date.now();
+  if (normalizeProviderProtocol(provider.protocol) === 'responses') {
+    // Chat 模式沿用 /models 连通测试；Responses 还必须实际验证协议桥接。
+    const model = body.model || config.models.find((m) => m.providerId === provider.id && m.enabled !== false && (!m.kind || m.kind === 'chat'))?.model;
+    let selected = model;
+    if (!selected) {
+      const discovered = await discoverModels(provider, { timeoutMs: 15000, clientProfile: config.settings.upstreamClientProfile });
+      if (!discovered.ok) return jsonResponse({ ok: false, ms: Date.now() - started, message: discovered.message });
+      selected = discovered.models.find((m) => m.kind === 'chat')?.id;
+    }
+    if (!selected) return jsonResponse({ ok: false, ms: Date.now() - started, message: '没有可用于 Responses 测试的聊天模型，请先添加模型或指定 model。' });
+    return probeModel(config, provider, selected, false, started);
+  }
   const result = await discoverModels(provider, { timeoutMs: 15000, clientProfile: config.settings.upstreamClientProfile });
   return jsonResponse({
     ok: result.ok,
@@ -412,28 +428,36 @@ async function testModel(env, config, body) {
   const provider = providerOf(config, model);
   if (!provider) return apiError(404, '模型所属的提供商已被删除。');
 
-  const started = Date.now();
+  return probeModel(config, provider, model.model, model.kind === 'embedding');
+}
+
+async function probeModel(config, provider, modelName, isEmbedding, started = Date.now()) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20000);
   try {
-    const isEmbedding = model.kind === 'embedding';
-    const url = joinUrl(provider.baseUrl, isEmbedding ? 'embeddings' : 'chat/completions');
+    const bridge = !isEmbedding && normalizeProviderProtocol(provider.protocol) === 'responses';
+    const url = joinUrl(provider.baseUrl, isEmbedding ? 'embeddings' : bridge ? 'responses' : 'chat/completions');
     const payload = isEmbedding
-      ? { model: model.model, input: 'ping' }
-      : { model: model.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false };
+      ? { model: modelName, input: 'ping' }
+      : { model: modelName, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false };
     const res = await fetch(url, {
       method: 'POST',
       headers: buildUpstreamHeaders(provider, config.settings.upstreamClientProfile,
-        { scene: 'chat', protocol: 'openai', model: model.model }, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify(payload),
+        { scene: 'chat', protocol: 'openai', model: modelName }, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(bridge ? chatToResponses(payload) : payload),
       signal: controller.signal,
     });
-    const text = await res.text();
+    const text = await (bridge ? bridgeResponsesResponse(res, { model: modelName }) : res).text();
+    let valid = res.ok;
+    if (bridge && res.ok) {
+      const converted = JSON.parse(text);
+      valid = !converted.error && Array.isArray(converted.choices);
+    }
     return jsonResponse({
-      ok: res.ok,
+      ok: valid,
       status: res.status,
       ms: Date.now() - started,
-      message: res.ok ? '调用成功。' : text.slice(0, 300),
+      message: valid ? '调用成功。' : text.slice(0, 300),
     });
   } catch (err) {
     const aborted = err && (err.name === 'AbortError' || err.name === 'TimeoutError');

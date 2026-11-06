@@ -7,6 +7,7 @@
 //  4. 统计只在内存里累加，不落 KV（重启即清零，面板里有说明）。
 
 import { newId } from './crypto.js';
+import { normalizeProviderProtocol } from './responses-bridge.js';
 
 export const CONFIG_KEY = 'gw:config';
 export const KEYS_KEY = 'gw:apikeys';
@@ -46,7 +47,7 @@ export const DEFAULT_CONFIG = {
 
 function ensureShape(cfg) {
   const out = { ...DEFAULT_CONFIG, ...(cfg || {}) };
-  out.providers = Array.isArray(out.providers) ? out.providers : [];
+  out.providers = Array.isArray(out.providers) ? out.providers.map((p) => ({ ...p, protocol: normalizeProviderProtocol(p && p.protocol) })) : [];
   out.models = Array.isArray(out.models) ? out.models : [];
   out.settings = { ...DEFAULT_SETTINGS, ...(out.settings || {}) };
   return out;

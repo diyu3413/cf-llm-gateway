@@ -575,6 +575,33 @@ for (const profile of ['claude-code', 'codex', 'opencode', 'gemini-cli', 'off'])
 }
 responders.delete('settings/save'); STATE.config = initialConfig;
 
+console.log('\n[8] Provider protocol selector and string roundtrip');
+await pick('#reloadBtn').click(); goTab('providers'); pick('#addProv').click(); dlg = dialog();
+let protocolSelect = dlg.querySelector('#pProtocol');
+ok('Provider protocol defaults chat with exact two choices', protocolSelect.value === 'chat' && protocolSelect.querySelectorAll('option').map((el) => el.value).join(',') === 'chat,responses');
+ok('Provider protocol has label and associated hint', Boolean(dlg.querySelector('label[for="pProtocol"]')) && protocolSelect.getAttribute('aria-describedby') === 'pProtocolHint' && dlg.querySelector('#pProtocolHint').textContent.includes('客户端接口不变'));
+dlg.dismiss();
+const providerSnapshot = structuredClone(STATE.config.providers);
+responders.set('providers/save', (options) => {
+  const provider = JSON.parse(options.body).provider;
+  STATE.config.providers = STATE.config.providers.map((p) => p.id === provider.id ? { ...p, ...provider } : p);
+  return jsonRes({ ok: true, provider });
+});
+for (const protocol of ['responses', 'chat']) {
+  goTab('providers'); pick('[data-edit="p1"]').click(); dlg = dialog();
+  dlg.querySelector('#pProtocol').value = protocol;
+  await dlg.querySelector('#dlgOk').click(); await settle();
+  const saved = calls.filter((c) => c.path === 'providers/save').at(-1).body.provider;
+  ok(protocol + ' protocol serializes string without Number/NaN/null', saved.protocol === protocol && typeof saved.protocol === 'string' && typeof saved.enabled === 'boolean');
+  ok(protocol + ' badge visible on provider card', pick('#pane').innerHTML.includes(protocol === 'responses' ? '>Responses</span>' : '>Chat Completions</span>'));
+  pick('[data-edit="p1"]').click(); dlg = dialog();
+  ok(protocol + ' edit readback selects saved protocol', dlg.querySelector('#pProtocol').value === protocol);
+  dlg.dismiss();
+}
+STATE.config.providers[0].protocol = 'bogus'; await pick('#reloadBtn').click(); goTab('providers'); pick('[data-edit="p1"]').click();
+ok('Invalid provider protocol readback falls back chat', dialog().querySelector('#pProtocol').value === 'chat');
+dialog().dismiss(); responders.delete('providers/save'); STATE.config.providers = providerSnapshot;
+
 writeFileSync('/tmp/ui-panes.json', JSON.stringify(seen, null, 2));
 globalThis.setTimeout = nativeSetTimeout;
 console.log('\nPassed ' + pass + ', failed ' + fail + '\n');

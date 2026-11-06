@@ -437,6 +437,281 @@ function buildUpstreamHeaders(provider, profile, options, defaults = {}) {
   return Object.fromEntries(headers);
 }
 
+// ---------- src/lib/responses-bridge.js ----------
+// Chat Completions ⇄ Responses；只处理无状态、客户端提供的消息历史。
+
+function normalizeProviderProtocol(value) {
+  return value === 'responses' ? 'responses' : 'chat';
+}
+
+function responsesInputContent(content) {
+  if (typeof content === 'string') return [{ type: 'input_text', text: content }];
+  return (Array.isArray(content) ? content : []).flatMap((part) => {
+    if (!part) return [];
+    if (part.type === 'text') return [{ type: 'input_text', text: part.text || '' }];
+    if (part.type === 'image_url' && part.image_url && part.image_url.url) {
+      return [{ type: 'input_image', image_url: part.image_url.url, ...(part.image_url.detail ? { detail: part.image_url.detail } : {}) }];
+    }
+    return [];
+  });
+}
+
+function chatToResponses(body) {
+  const instructions = [];
+  const input = [];
+  for (const message of Array.isArray(body.messages) ? body.messages : []) {
+    if (!message) continue;
+    if (message.role === 'system') {
+      const text = responsesInputContent(message.content).filter((p) => p.type === 'input_text').map((p) => p.text).join('\n');
+      if (text) instructions.push(text);
+      continue;
+    }
+    if (message.role === 'tool') {
+      // Responses function output 可以是字符串或 input_text/input_image 数组。
+      input.push({ type: 'function_call_output', call_id: message.tool_call_id,
+        output: typeof message.content === 'string' ? message.content : responsesInputContent(message.content) });
+      continue;
+    }
+    if (!['user', 'assistant', 'developer'].includes(message.role)) continue;
+    // EasyInputMessage 支持 assistant 历史 + input_text，无需伪造输出 message 的 id/status。
+    const content = responsesInputContent(message.content);
+    if (content.length) input.push({ type: 'message', role: message.role, content });
+    if (message.role === 'assistant') {
+      for (const call of message.tool_calls || []) {
+        if (call.type !== 'function' || !call.function) continue;
+        input.push({ type: 'function_call', call_id: call.id, name: call.function.name, arguments: call.function.arguments || '' });
+      }
+    }
+  }
+  const out = { model: body.model, input, store: body.store ?? false };
+  if (instructions.length) out.instructions = instructions.join('\n\n');
+  for (const key of ['temperature', 'top_p', 'stream', 'parallel_tool_calls']) {
+    if (body[key] != null) out[key] = body[key];
+  }
+  const max = body.max_completion_tokens ?? body.max_tokens;
+  if (max != null) out.max_output_tokens = max;
+  if (Array.isArray(body.tools)) {
+    out.tools = body.tools.filter((t) => t && t.type === 'function' && t.function).map((t) => {
+      const f = t.function;
+      // Chat 默认非 strict；Responses 默认可能补齐 strict schema，显式保持原语义。
+      return { type: 'function', name: f.name, ...(f.description != null ? { description: f.description } : {}),
+        ...(f.parameters != null ? { parameters: f.parameters } : {}), strict: f.strict ?? false };
+    });
+  }
+  const choice = body.tool_choice;
+  if (['auto', 'none', 'required'].includes(choice)) out.tool_choice = choice;
+  else if (choice && choice.type === 'function' && choice.function) out.tool_choice = { type: 'function', name: choice.function.name };
+  // 其余顶层参数一律不透传；包含 Responses 的有状态/内置工具参数。
+  return out;
+}
+
+function responsesUsage(usage) {
+  if (!usage) return undefined;
+  const prompt = usage.input_tokens || 0;
+  const completion = usage.output_tokens || 0;
+  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: usage.total_tokens ?? (prompt + completion),
+    ...(usage.input_tokens_details ? { prompt_tokens_details: usage.input_tokens_details } : {}),
+    ...(usage.output_tokens_details ? { completion_tokens_details: usage.output_tokens_details } : {}) };
+}
+
+function responsesFinishReason(response, hasTools = false) {
+  if (response.status === 'incomplete' && response.incomplete_details?.reason === 'max_output_tokens') return 'length';
+  if (response.incomplete_details?.reason === 'content_filter') return 'content_filter';
+  if (response.status === 'incomplete') return 'length';
+  return hasTools ? 'tool_calls' : 'stop';
+}
+
+function responsesError(event) {
+  const error = event.error || event.response?.error;
+  if (error) return { error: typeof error === 'string' ? { message: error } : error };
+  return { error: { message: event.message || 'Responses 上游流未正常结束。', type: 'api_error', code: event.code || 'responses_stream_error' } };
+}
+
+function responsesToChat(response, model = '') {
+  if (response && (response.error || response.status === 'failed')) return responsesError(response);
+  if (!response || !Array.isArray(response.output)) throw new Error('Responses 上游返回无效响应（缺少 output 数组）。');
+  const text = [];
+  const calls = [];
+  let refusal = '';
+  for (const item of response.output || []) {
+    if (item.type === 'message') {
+      for (const part of item.content || []) {
+        if (part.type === 'output_text') text.push(part.text || '');
+        if (part.type === 'refusal') refusal += part.refusal || '';
+      }
+    } else if (item.type === 'function_call') {
+      calls.push({ id: item.call_id || item.id, type: 'function', function: { name: item.name, arguments: item.arguments || '' } });
+    }
+  }
+  return { id: response.id || 'chatcmpl-responses', object: 'chat.completion', created: response.created_at || 0,
+    model: response.model || model,
+    choices: [{ index: 0, message: { role: 'assistant', content: text.length ? text.join('') : calls.length || refusal ? null : '',
+      ...(calls.length ? { tool_calls: calls } : {}), ...(refusal ? { refusal } : {}) }, finish_reason: responsesFinishReason(response, calls.length > 0) }],
+    ...(response.usage ? { usage: responsesUsage(response.usage) } : {}) };
+}
+
+// 按 SSE record 而不是网络 chunk 解析：支持 UTF-8 分片、CRLF、event 与多行 data。
+function streamResponsesToChat(readable, model = '') {
+  const dec = new TextDecoder(), enc = new TextEncoder();
+  let buffer = '', eventName = '', data = [];
+  let response = { model }, started = false, terminal = false, failed = false;
+  const tools = new Map(); // Responses output_index -> Chat tool index/已发送参数长度
+  const textLengths = new Map(); // output_index:content_index -> 已发送字符数
+
+  function chunk(controller, delta, finish = null, usage) {
+    const payload = { id: response.id || 'chatcmpl-responses', object: 'chat.completion.chunk', created: response.created_at || 0,
+      model: response.model || model, choices: [{ index: 0, delta, finish_reason: finish }], ...(usage ? { usage } : {}) };
+    controller.enqueue(enc.encode('data: ' + JSON.stringify(payload) + '\n\n'));
+  }
+  function start(controller) {
+    if (started) return;
+    started = true;
+    chunk(controller, { role: 'assistant', content: '' });
+  }
+  function error(event, controller) {
+    if (failed || terminal) return;
+    failed = true;
+    // 不发 [DONE] 或成功收尾；现有 streamTailError / Anthropic / Agent 继续识别该错误。
+    controller.enqueue(enc.encode('data: ' + JSON.stringify(responsesError(event)) + '\n\n'));
+  }
+  function textDelta(event, controller, full = false) {
+    const key = (event.output_index ?? 0) + ':' + (event.content_index ?? 0);
+    const length = textLengths.get(key) || 0;
+    const value = full ? String(event.text || '').slice(length) : String(event.delta || '');
+    if (value) { start(controller); chunk(controller, { content: value }); }
+    textLengths.set(key, length + value.length);
+  }
+  function tool(event, controller, full = false) {
+    const item = event.item || {};
+    const key = event.output_index ?? event.item_id ?? item.id;
+    let state = tools.get(key);
+    if (!state) { state = { index: tools.size, sent: 0, pending: '', announced: false }; tools.set(key, state); }
+    if (item.name) state.name = item.name;
+    if (item.call_id) state.id = item.call_id;
+    if (!state.announced && state.name && state.id) {
+      start(controller);
+      chunk(controller, { tool_calls: [{ index: state.index, id: state.id, type: 'function', function: { name: state.name, arguments: '' } }] });
+      state.announced = true;
+    }
+    if (!full) state.pending += event.delta || '';
+    else if (typeof item.arguments === 'string') state.pending = item.arguments.slice(state.sent);
+    if (state.announced && state.pending) {
+      chunk(controller, { tool_calls: [{ index: state.index, function: { arguments: state.pending } }] });
+      state.sent += state.pending.length;
+      state.pending = '';
+    }
+  }
+  function itemDone(item, index, controller) {
+    if (item.type === 'function_call') tool({ item, output_index: index }, controller, true);
+    if (item.type === 'message') {
+      for (const [contentIndex, part] of (item.content || []).entries()) {
+        if (part.type === 'output_text') textDelta({ output_index: index, content_index: contentIndex, text: part.text }, controller, true);
+      }
+    }
+  }
+  function handle(event, controller) {
+    if (failed || terminal) return;
+    const type = event.type || eventName;
+    if (event.error || type === 'error' || type === 'response.failed') { error(event, controller); return; }
+    if (type === 'response.created' || type === 'response.in_progress') {
+      response = { ...response, ...event.response }; start(controller);
+    } else if (type === 'response.output_text.delta') textDelta(event, controller);
+    else if (type === 'response.output_text.done') textDelta(event, controller, true);
+    else if (type === 'response.output_item.added' && event.item?.type === 'function_call') tool(event, controller);
+    else if (type === 'response.function_call_arguments.delta') tool(event, controller);
+    else if (type === 'response.function_call_arguments.done') tool({ ...event, item: { arguments: event.arguments } }, controller, true);
+    else if (type === 'response.output_item.done') itemDone(event.item || {}, event.output_index, controller);
+    else if (type === 'response.refusal.delta') { start(controller); chunk(controller, { refusal: event.delta || '' }); }
+    else if (type === 'response.completed' || type === 'response.incomplete') {
+      response = { ...response, ...event.response };
+      if (response.error || response.status === 'failed') { error(event, controller); return; }
+      for (const [index, item] of (response.output || []).entries()) itemDone(item, index, controller);
+      if ([...tools.values()].some((t) => !t.announced)) { error({ message: 'Responses 工具调用缺少 name/call_id。' }, controller); return; }
+      start(controller);
+      chunk(controller, {}, responsesFinishReason(response, tools.size > 0), responsesUsage(response.usage));
+      controller.enqueue(enc.encode('data: [DONE]\n\n'));
+      terminal = true;
+    }
+  }
+  function dispatch(controller) {
+    if (data.length) {
+      const payload = data.join('\n');
+      if (payload !== '[DONE]') {
+        try { handle(JSON.parse(payload), controller); }
+        catch { error({ message: 'Responses 上游返回无效 SSE JSON。' }, controller); }
+      }
+    }
+    eventName = ''; data = [];
+  }
+  function line(value, controller) {
+    if (!value) { dispatch(controller); return; }
+    if (value.startsWith('event:')) eventName = value.slice(6).trim();
+    if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''));
+  }
+  function consume(controller, flush = false) {
+    // 最后一字节 CR 可能是跨 chunk 的 CRLF，先保留。
+    let match;
+    while ((match = /\r\n|\r|\n/.exec(buffer))) {
+      if (!flush && match[0] === '\r' && match.index === buffer.length - 1) break;
+      line(buffer.slice(0, match.index), controller);
+      buffer = buffer.slice(match.index + match[0].length);
+    }
+    if (buffer.length + data.join('\n').length > 4 * 1024 * 1024) throw new Error('Responses SSE event 超过 4 MiB');
+  }
+  function emitRecordBatch(controller, fn) {
+    // 保持一个上游网络 chunk 内的错误与正文同块可见，供现有 peekStreamErrors 扫描。
+    // 若逐个 enqueue role/delta，原首块错误可能被角色块挡住而错过故障转移。
+    const records = [];
+    fn({ enqueue(value) { records.push(value); } });
+    if (records.length) {
+      const merged = new Uint8Array(records.reduce((n, r) => n + r.byteLength, 0));
+      let offset = 0;
+      for (const record of records) { merged.set(record, offset); offset += record.byteLength; }
+      controller.enqueue(merged);
+    }
+  }
+  return readable.pipeThrough(new TransformStream({
+    transform(value, controller) {
+      buffer += dec.decode(value, { stream: true });
+      emitRecordBatch(controller, (batch) => consume(batch));
+    },
+    flush(controller) {
+      emitRecordBatch(controller, (batch) => {
+        buffer += dec.decode(); consume(batch, true);
+        if (buffer) line(buffer, batch);
+        dispatch(batch);
+        if (!terminal && !failed) error({ message: 'Responses 上游流中断，未收到完成事件。' }, batch);
+      });
+    },
+  }));
+}
+
+// 非 2xx 必须保持 Response 本体不变；JSON 转换延后到消费 body，保留响应头超时语义。
+function bridgeResponsesResponse(res, { stream = false, model = '', maxResponseBytes = Infinity } = {}) {
+  if (!res.ok || !res.body) return res;
+  const headers = new Headers(res.headers);
+  for (const name of ['content-length', 'content-encoding', 'etag', 'content-md5']) headers.delete(name);
+  headers.set('content-type', stream ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8');
+  let body;
+  if (stream) body = streamResponsesToChat(res.body, model);
+  else {
+    const dec = new TextDecoder(), enc = new TextEncoder();
+    let text = '', bytes = 0;
+    body = res.body.pipeThrough(new TransformStream({
+      transform(value) {
+        bytes += value.byteLength;
+        if (bytes > maxResponseBytes) throw new Error('Responses 上游响应体超过大小限制');
+        text += dec.decode(value, { stream: true });
+      },
+      flush(controller) {
+        text += dec.decode();
+        controller.enqueue(enc.encode(JSON.stringify(responsesToChat(JSON.parse(text), model))));
+      },
+    }));
+  }
+  return new Response(body, { status: res.status, statusText: res.statusText, headers });
+}
+
 // ---------- src/lib/caps.js ----------
 // 能力标注。
 // 现实问题：OpenAI 的 /v1/models 只返回 id，几乎没有厂商在里面给出模态信息。
@@ -543,7 +818,7 @@ const DEFAULT_CONFIG = {
 
 function ensureShape(cfg) {
   const out = { ...DEFAULT_CONFIG, ...(cfg || {}) };
-  out.providers = Array.isArray(out.providers) ? out.providers : [];
+  out.providers = Array.isArray(out.providers) ? out.providers.map((p) => ({ ...p, protocol: normalizeProviderProtocol(p && p.protocol) })) : [];
   out.models = Array.isArray(out.models) ? out.models : [];
   out.settings = { ...DEFAULT_SETTINGS, ...(out.settings || {}) };
   return out;
@@ -2073,7 +2348,8 @@ function streamErrorIn(head) {
 }
 
 async function forwardOnce({ provider, model, path, body, headerTimeoutMs, settings, signal, pinnedVision = false, preserveVisionMessages = false }) {
-  const url = joinUrl(provider.baseUrl, path);
+  const bridge = path === 'chat/completions' && normalizeProviderProtocol(provider.protocol) === 'responses';
+  const url = joinUrl(provider.baseUrl, bridge ? 'responses' : path);
   const controller = new AbortController();
   const abort = () => controller.abort();
   if (signal) {
@@ -2099,13 +2375,14 @@ async function forwardOnce({ provider, model, path, body, headerTimeoutMs, setti
           Accept: body.stream ? 'text/event-stream' : 'application/json',
         }),
       // 辅助视觉请求固定使用独立 body，模型覆盖不能删除图片或改成流式/工具调用。
-      body: JSON.stringify(outgoing),
+      body: JSON.stringify(bridge ? chatToResponses(outgoing) : outgoing),
       signal: controller.signal,
     });
     // 收到响应头就解除超时，否则流式回答会被中途掐断。
     settled = true;
     clearTimeout(timer);
-    return { res, release };
+    return { res: bridge ? bridgeResponsesResponse(res, { stream: Boolean(outgoing.stream), model: outgoing.model,
+      maxResponseBytes: pinnedVision ? VISION_LIMITS.responseBytes : Infinity }) : res, release };
   } catch (err) {
     settled = true;
     clearTimeout(timer);
@@ -3400,6 +3677,7 @@ function uiApp() {
         '<div class="grow"><div class="title-s">' + esc(p.name) + (p.enabled === false ? ' <span class="chip">已停用</span>' : '') + '</div>' +
         '<div class="body-s muted ellipsis mono">' + esc(p.baseUrl) + '</div>' +
         '<div class="chips" style="margin-top:8px"><span class="chip">' + esc(p.keyMask || '无 key') + '</span>' +
+        '<span class="chip">' + (p.protocol === 'responses' ? 'Responses' : 'Chat Completions') + '</span>' +
         '<span class="chip">鉴权 ' + esc(p.authStyle) + '</span><span class="chip">' + count + ' 个模型已入链</span></div></div>' +
         '<div class="acts">' +
         '<button class="btn tonal small" data-test="' + p.id + '">测试</button>' +
@@ -3447,7 +3725,11 @@ function uiApp() {
       (existing ? '编辑提供商' : '添加提供商'),
       '<div class="field"><label for="pType">预设</label><select id="pType">' + opts + '</select><div class="hint" id="pNote"></div></div>' +
       '<div class="field"><label for="pName">显示名称</label><input id="pName" value="' + esc(p.name || '') + '"></div>' +
-      '<div class="field"><label for="pUrl">Base URL（OpenAI 兼容端点，末尾不要带 /chat/completions）</label><input id="pUrl" class="mono" value="' + esc(p.baseUrl || '') + '"></div>' +
+      '<div class="field"><label for="pUrl">Base URL（末尾不要带 /chat/completions 或 /responses）</label><input id="pUrl" class="mono" value="' + esc(p.baseUrl || '') + '"></div>' +
+      '<div class="field"><label for="pProtocol">接口协议</label><select id="pProtocol" aria-describedby="pProtocolHint">' +
+      '<option value="chat"' + (p.protocol !== 'responses' ? ' selected' : '') + '>Chat Completions</option>' +
+      '<option value="responses"' + (p.protocol === 'responses' ? ' selected' : '') + '>Responses</option></select>' +
+      '<div class="hint" id="pProtocolHint">默认 Chat Completions。Responses 自动翻译聊天、工具与图片请求；客户端接口不变。协议跟随提供商，模型无需单独设置。</div></div>' +
       '<div class="field"><label for="pKey">API Key' + (existing ? '（留空表示不修改）' : '') + '</label><input id="pKey" type="password" autocomplete="off" placeholder="' + esc(existing && existing.keyMask ? existing.keyMask : '') + '"></div>' +
       '<div class="field"><label for="pAuth">鉴权方式</label><select id="pAuth">' +
       ['bearer', 'api-key', 'x-api-key', 'custom'].map(function (a) {
@@ -3480,6 +3762,7 @@ function uiApp() {
         name: nameIn.value.trim(),
         baseUrl: urlIn.value.trim(),
         apiKey: $('#pKey', dlg).value.trim(),
+        protocol: $('#pProtocol', dlg).value,
         authStyle: authSel.value,
         authHeaderName: $('#pHeadName', dlg).value.trim(),
         authHeaderPrefix: $('#pHeadPrefix', dlg).value.trim(),
@@ -4983,6 +5266,7 @@ function sanitizeProviderInput(input, existing) {
     name: String(input.name || (preset && preset.name) || '未命名提供商').slice(0, 60),
     type: String(input.type || 'custom'),
     baseUrl: String(input.baseUrl || (preset && preset.baseUrl) || '').trim(),
+    protocol: normalizeProviderProtocol(input.protocol),
     authStyle: input.authStyle || (preset && preset.authStyle) || 'bearer',
     authHeaderName: String(input.authHeaderName || '').trim(),
     authHeaderPrefix: String(input.authHeaderPrefix || '').trim(),
@@ -5034,10 +5318,11 @@ function resolveProviderForProbe(config, body) {
     if (!p) return null;
     // 面板里改了 key 但还没保存时，允许用草稿值探测。
     const draft = body.provider || {};
+    const protocol = Object.prototype.hasOwnProperty.call(draft, 'protocol') ? normalizeProviderProtocol(draft.protocol) : normalizeProviderProtocol(p.protocol);
     if (typeof draft.apiKey === 'string' && draft.apiKey && !draft.apiKey.includes('****')) {
-      return { ...p, apiKey: draft.apiKey.trim(), baseUrl: draft.baseUrl || p.baseUrl, authStyle: draft.authStyle || p.authStyle };
+      return { ...p, protocol, apiKey: draft.apiKey.trim(), baseUrl: draft.baseUrl || p.baseUrl, authStyle: draft.authStyle || p.authStyle };
     }
-    return p;
+    return { ...p, protocol };
   }
   const draft = body.provider || {};
   const preset = findPreset(draft.type);
@@ -5047,6 +5332,7 @@ function resolveProviderForProbe(config, body) {
     type: draft.type || 'custom',
     baseUrl: String(draft.baseUrl || (preset && preset.baseUrl) || '').trim(),
     apiKey: String(draft.apiKey || '').trim(),
+    protocol: normalizeProviderProtocol(draft.protocol),
     authStyle: draft.authStyle || (preset && preset.authStyle) || 'bearer',
     authHeaderName: draft.authHeaderName || '',
     authHeaderPrefix: draft.authHeaderPrefix || '',
@@ -5073,6 +5359,18 @@ async function testProvider(env, config, body) {
   const provider = resolveProviderForProbe(config, body);
   if (!provider) return apiError(404, '提供商不存在。');
   const started = Date.now();
+  if (normalizeProviderProtocol(provider.protocol) === 'responses') {
+    // Chat 模式沿用 /models 连通测试；Responses 还必须实际验证协议桥接。
+    const model = body.model || config.models.find((m) => m.providerId === provider.id && m.enabled !== false && (!m.kind || m.kind === 'chat'))?.model;
+    let selected = model;
+    if (!selected) {
+      const discovered = await discoverModels(provider, { timeoutMs: 15000, clientProfile: config.settings.upstreamClientProfile });
+      if (!discovered.ok) return jsonResponse({ ok: false, ms: Date.now() - started, message: discovered.message });
+      selected = discovered.models.find((m) => m.kind === 'chat')?.id;
+    }
+    if (!selected) return jsonResponse({ ok: false, ms: Date.now() - started, message: '没有可用于 Responses 测试的聊天模型，请先添加模型或指定 model。' });
+    return probeModel(config, provider, selected, false, started);
+  }
   const result = await discoverModels(provider, { timeoutMs: 15000, clientProfile: config.settings.upstreamClientProfile });
   return jsonResponse({
     ok: result.ok,
@@ -5190,28 +5488,36 @@ async function testModel(env, config, body) {
   const provider = providerOf(config, model);
   if (!provider) return apiError(404, '模型所属的提供商已被删除。');
 
-  const started = Date.now();
+  return probeModel(config, provider, model.model, model.kind === 'embedding');
+}
+
+async function probeModel(config, provider, modelName, isEmbedding, started = Date.now()) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20000);
   try {
-    const isEmbedding = model.kind === 'embedding';
-    const url = joinUrl(provider.baseUrl, isEmbedding ? 'embeddings' : 'chat/completions');
+    const bridge = !isEmbedding && normalizeProviderProtocol(provider.protocol) === 'responses';
+    const url = joinUrl(provider.baseUrl, isEmbedding ? 'embeddings' : bridge ? 'responses' : 'chat/completions');
     const payload = isEmbedding
-      ? { model: model.model, input: 'ping' }
-      : { model: model.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false };
+      ? { model: modelName, input: 'ping' }
+      : { model: modelName, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false };
     const res = await fetch(url, {
       method: 'POST',
       headers: buildUpstreamHeaders(provider, config.settings.upstreamClientProfile,
-        { scene: 'chat', protocol: 'openai', model: model.model }, { 'Content-Type': 'application/json' }),
-      body: JSON.stringify(payload),
+        { scene: 'chat', protocol: 'openai', model: modelName }, { 'Content-Type': 'application/json' }),
+      body: JSON.stringify(bridge ? chatToResponses(payload) : payload),
       signal: controller.signal,
     });
-    const text = await res.text();
+    const text = await (bridge ? bridgeResponsesResponse(res, { model: modelName }) : res).text();
+    let valid = res.ok;
+    if (bridge && res.ok) {
+      const converted = JSON.parse(text);
+      valid = !converted.error && Array.isArray(converted.choices);
+    }
     return jsonResponse({
-      ok: res.ok,
+      ok: valid,
       status: res.status,
       ms: Date.now() - started,
-      message: res.ok ? '调用成功。' : text.slice(0, 300),
+      message: valid ? '调用成功。' : text.slice(0, 300),
     });
   } catch (err) {
     const aborted = err && (err.name === 'AbortError' || err.name === 'TimeoutError');

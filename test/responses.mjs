@@ -57,6 +57,14 @@ let mock = (request) => {
   if (request.url.endsWith('/models')) return json({ data: [{ id: 'responses-model' }] });
   if (!request.url.endsWith('/responses')) return json({ error: { message: '只支持 /responses', type: 'invalid_request_error' } }, 400);
   assert.ok(request.body.input && !request.body.messages && !request.body.max_tokens);
+  for (const item of request.body.input) {
+    if (item.type !== 'message' || item.role !== 'assistant') continue;
+    for (const part of item.content || []) {
+      if (!['output_text', 'refusal'].includes(part.type)) {
+        return json({ error: { message: "Invalid value: '" + part.type + "'. Supported values are: 'output_text' and 'refusal'.", type: 'invalid_request_error' } }, 400);
+      }
+    }
+  }
   if (request.body.max_output_tokens != null && request.body.max_output_tokens < 16) {
     return json({ error: { message: "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16, but got " + request.body.max_output_tokens + ' instead.', type: 'invalid_request_error' } }, 400);
   }
@@ -82,8 +90,28 @@ async function call(path, body) {
 const admin = async (action, body) => (await call('/admin/api/' + action, body)).json();
 const state = async () => (await admin('state')).config;
 const chat = { model: 'public-alias', messages: [{ role: 'user', content: 'ping' }] };
+const history = { ...chat, messages: [
+  { role: 'user', content: 'first question' },
+  { role: 'assistant', content: 'first answer' },
+  { role: 'user', content: [{ type: 'text', text: 'follow up' }] },
+] };
+const toolHistory = { ...chat, messages: [
+  { role: 'user', content: 'lookup then summarize' },
+  { role: 'assistant', content: null, tool_calls: [{ id: 'call_history', type: 'function', function: { name: 'lookup', arguments: '{"q":"history"}' } }] },
+  { role: 'tool', tool_call_id: 'call_history', content: 'history found' },
+  { role: 'assistant', content: [{ type: 'text', text: 'summary' }] },
+  { role: 'user', content: 'continue' },
+], tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }] };
 
 try {
+  console.log('\n[Responses: strict assistant history validation]');
+  const invalidHistory = { url: 'https://responses-only.test/v1/responses', body: { input: [{ type: 'message', role: 'assistant', content: [{ type: 'input_text', text: 'old answer' }] }] } };
+  const rejected = await mock(invalidHistory); const rejectedBody = await rejected.json();
+  check('模拟上游拒绝 assistant input_text，保留真实 400 错误形状', rejected.status === 400 && rejectedBody.error.type === 'invalid_request_error' && rejectedBody.error.message.includes("Invalid value: 'input_text'. Supported values are: 'output_text' and 'refusal'."));
+  const replay = await mock({ ...invalidHistory, body: chatToResponses(history) });
+  const replayBody = await replay.json();
+  check('多轮桥接历史通过严格模拟上游：' + JSON.stringify(replayBody.error || {}), replay.status === 200 && replayBody.output[0].content[0].text === '你好');
+
   console.log('\n[Responses: pure request translation]');
   for (const invalid of [undefined, null, '', 'chat', 'Responses', 'bogus', '__proto__', {}, [], ['responses'], 1]) check('协议回落 chat：' + JSON.stringify(invalid), normalizeProviderProtocol(invalid) === 'chat');
   check('responses 白名单', normalizeProviderProtocol('responses') === 'responses');
@@ -100,7 +128,7 @@ try {
   check('翻译不改输入对象', JSON.stringify(body) === before);
   check('model 原样与 instructions 按顺序合并', translated.model === 'upstream' && translated.instructions === 'first\n\nsecond');
   check('图片映射 input_image 保留 data URI/detail', translated.input[0].content[1].type === 'input_image' && translated.input[0].content[1].image_url === 'data:image/png;base64,AAAA' && translated.input[0].content[1].detail === 'high');
-  check('assistant 历史用合法 EasyInputMessage input_text', translated.input[1].role === 'assistant' && translated.input[1].content[0].type === 'input_text');
+  check('assistant 历史文本为 output_text', translated.input[1].role === 'assistant' && translated.input[1].content[0].type === 'output_text');
   check('function_call / output 配对保留 call_id', translated.input[2].type === 'function_call' && translated.input[2].call_id === 'call_1' && translated.input[2].arguments === '{"q":"x"}' && translated.input[3].type === 'function_call_output' && translated.input[3].output === 'found');
   check('developer 保留合法原生角色', translated.input[4].role === 'developer');
   check('工具输出图片不丢失', translated.input[5].output[1].type === 'input_image');
@@ -129,6 +157,36 @@ try {
   }
   check('显式 strict true 保留', chatToResponses({ ...body, tools: [{ type: 'function', function: { name: 'f', parameters: {}, strict: true } }] }).tools[0].strict === true);
   check('纯工具 assistant null 不生成空 message', chatToResponses({ messages: [{ role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'f', arguments: '{}' } }] }] }).input[0].type === 'function_call');
+  const mappedHistory = chatToResponses(history);
+  check('user→assistant→user 角色与文本不变，仅 assistant 用 output_text', JSON.stringify(mappedHistory.input) === JSON.stringify([
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first question' }] },
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'first answer' }] },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'follow up' }] },
+  ]));
+  check('输入侧 developer 文本仍为 input_text，system 仍合并 instructions', translated.input[4].content[0].type === 'input_text' && translated.instructions === 'first\n\nsecond');
+  const assistantParts = { messages: [{ role: 'assistant', content: [
+    { type: 'text', text: 'answer' }, { type: 'output_text', text: 'native answer', annotations: [] },
+    { type: 'refusal', refusal: 'not allowed' },
+    { type: 'image_url', image_url: { url: 'https://image.test/assistant.png' } },
+    { type: 'input_image', image_url: 'https://image.test/native.png' },
+    { type: 'input_audio', input_audio: { data: 'AAAA', format: 'wav' } }, null,
+  ] }] };
+  const assistantBefore = JSON.stringify(assistantParts); const mappedParts = chatToResponses(assistantParts);
+  check('assistant 文本数组/native output_text/refusal 保留，非法图片/音频丢弃', JSON.stringify(mappedParts.input[0].content) === JSON.stringify([
+    { type: 'output_text', text: 'answer' }, { type: 'output_text', text: 'native answer' }, { type: 'refusal', refusal: 'not allowed' },
+  ]));
+  check('assistant 原生 input_text 文本降级为合法 output_text', chatToResponses({ messages: [{ role: 'assistant', content: [{ type: 'input_text', text: 'old serialized answer' }] }] }).input[0].content[0].type === 'output_text' && chatToResponses({ messages: [{ role: 'assistant', content: [{ type: 'input_text', text: 'old serialized answer' }] }] }).input[0].content[0].text === 'old serialized answer');
+  check('assistant 部件翻译不改原数组', JSON.stringify(assistantParts) === assistantBefore);
+  check('仅非法 assistant 图片不生成空 message，也不影响工具调用', chatToResponses({ messages: [{ ...toolHistory.messages[1], content: [{ type: 'image_url', image_url: { url: 'https://image.test/x' } }] }] }).input.length === 1 && chatToResponses({ messages: [{ ...toolHistory.messages[1], content: [{ type: 'image_url', image_url: { url: 'https://image.test/x' } }] }] }).input[0].type === 'function_call');
+  check('Chat message.refusal 可回放成 refusal 部件', JSON.stringify(chatToResponses({ messages: [{ role: 'assistant', content: null, refusal: 'no' }] }).input[0].content) === JSON.stringify([{ type: 'refusal', refusal: 'no' }]));
+  check('refusal 部件与同名 message.refusal 同时存在不重复', chatToResponses({ messages: [{ role: 'assistant', content: [{ type: 'refusal', refusal: 'no' }], refusal: 'no' }] }).input[0].content.length === 1);
+  const mappedTools = chatToResponses(toolHistory).input;
+  check('工具历史 function_call/output 次序、参数和 call_id 不变', mappedTools[1].type === 'function_call' && mappedTools[1].call_id === 'call_history' && mappedTools[1].arguments === '{"q":"history"}' && mappedTools[2].type === 'function_call_output' && mappedTools[2].call_id === 'call_history' && mappedTools[2].output === 'history found');
+  check('工具结果后的 assistant 文本数组用 output_text，后续 user 用 input_text', mappedTools[3].content[0].type === 'output_text' && mappedTools[3].content[0].text === 'summary' && mappedTools[4].content[0].type === 'input_text');
+  const acceptedRefusal = await mock({ ...invalidHistory, body: mappedParts });
+  check('严格模拟上游接受 output_text/refusal 组合历史', acceptedRefusal.status === 200);
+  const rejectedImage = await mock({ ...invalidHistory, body: { input: [{ type: 'message', role: 'assistant', content: [{ type: 'input_image', image_url: 'https://image.test/x' }] }] } });
+  check('严格模拟上游也拒绝非法 assistant input_image', rejectedImage.status === 400 && (await rejectedImage.json()).error.type === 'invalid_request_error');
 
   console.log('\n[Responses: pure non-stream and stream translation]');
   const converted = responsesToChat(result([message('你'), message('好'), functionItem()]));
@@ -202,6 +260,24 @@ try {
   check('自定义头/CORS/网关元数据保留', res.headers.get('x-mock') === 'responses' && res.headers.get('X-Gateway-Provider') === 'Responses Only' && res.headers.has('access-control-allow-origin'));
   const usageRow = (await admin('state')).usage.keys[0];
   check('非流式用量用映射真值', usageRow.prompt === 11 && usageRow.completion === 7);
+  console.log('\n[Responses: generated worker multi-turn history]');
+  for (const [label, replayBody] of [['普通历史', history], ['工具历史', toolHistory]]) {
+    for (const stream of [false, true]) {
+      const requestStart = requests.length;
+      res = await call('/v1/chat/completions', { ...replayBody, stream }); req = requests.at(-1);
+      const answer = stream ? await consumeOpenAIStream(res.body) : (await res.json()).choices?.[0].message;
+      check(label + ' stream=' + stream + ' 通过严格上游并收到正常正文/工具回复', res.status === 200 && requests.length === requestStart + 1 && req.url.endsWith('/responses') && (stream ? answer.content === '你好' && answer.toolCalls[0].id === 'call_1' && answer.finishReason === 'tool_calls' : answer?.content === '你好' && answer.tool_calls[0].id === 'call_1'));
+      const replayMessages = req.body.input.filter((i) => i.type === 'message');
+      check(label + ' stream=' + stream + ' assistant 仅 output_text/refusal，user 仍 input_text', replayMessages.some((i) => i.role === 'assistant') && replayMessages.every((i) => i.content.every((p) => i.role === 'assistant' ? ['output_text', 'refusal'].includes(p.type) : p.type === 'input_text')));
+      if (label === '工具历史') {
+        check('工具历史 stream=' + stream + ' function_call/output 原样配对回放', JSON.stringify(req.body.input) === JSON.stringify(mappedTools) && req.body.tools[0].name === 'lookup');
+      }
+    }
+  }
+  for (const [label, replayBody] of [['拒绝部件', assistantParts], ['Chat refusal 字段', { messages: [{ role: 'assistant', content: null, refusal: 'no' }, { role: 'user', content: 'try again' }] }]]) {
+    res = await call('/v1/chat/completions', { ...replayBody, model: 'public-alias' }); payload = await res.json(); req = requests.at(-1);
+    check(label + ' 经 worker 保留 refusal 并通过严格上游', res.status === 200 && payload.choices[0].message.content === '你好' && req.body.input[0].content.some((p) => p.type === 'refusal') && req.body.input[0].content.every((p) => ['output_text', 'refusal'].includes(p.type)));
+  }
   for (const [label, params, expected] of [
     ['max_tokens=1', { max_tokens: 1 }, 16],
     ['max_tokens=100', { max_tokens: 100 }, 100],
@@ -304,6 +380,10 @@ try {
   check('providers/test chat 连通检查仍只走 /models', chatProviderProbe.ok && requests.at(-1).url.endsWith('/models') && requests.at(-1).body === null);
   res = await call('/v1/chat/completions', { ...chat, max_tokens: 1, temperature: 3, top_p: -1 }); await res.text(); req = requests.at(-1);
   check('chat 路径不执行 Responses 钳制', res.status === 200 && req.url.endsWith('/chat/completions') && req.body.max_tokens === 1 && req.body.temperature === 3 && req.body.top_p === -1 && !Object.hasOwn(req.body, 'max_output_tokens'));
+  for (const [label, replayBody] of [['普通历史', history], ['工具历史', toolHistory], ['拒绝历史', { ...chat, messages: [{ role: 'assistant', content: [{ type: 'refusal', refusal: 'no' }], refusal: 'no' }, { role: 'user', content: 'retry' }] }]]) {
+    res = await call('/v1/chat/completions', replayBody); payload = await res.json(); req = requests.at(-1);
+    check('chat ' + label + ' 不经过 Responses 翻译，messages/tool_calls/refusal 原样透传', res.status === 200 && payload.choices[0].message.content === 'pong' && req.url.endsWith('/chat/completions') && JSON.stringify(req.body.messages) === JSON.stringify(replayBody.messages) && !Object.hasOwn(req.body, 'input'));
+  }
   mock = () => new Response(upstreamError, { status: 400 });
   res = await call('/v1/chat/completions', chat); const chatError = await res.json();
   check('400 与旧 chat 路径状态/体语义一致', res.status === 403 && chatError.error.type === bridgedError.error.type && chatError.error.details[0].status === bridgedError.error.details[0].status && chatError.error.details[0].error === bridgedError.error.details[0].error);
@@ -354,6 +434,8 @@ try {
   const agentResult = await buildFetchChat(agentEnv, { model: 'local-agent' })({ messages: body.messages, tools: body.tools });
   check('内嵌 Agent 无感知 text/tool/usage', agentResult.content === '你好' && agentResult.toolCalls[0].function.name === 'lookup' && agentResult.usage.prompt === 11);
   check('内嵌 Agent 实际 /responses + tools 扁平 + 指纹', requests.at(-1).url.endsWith('/responses') && requests.at(-1).body.tools[0].name === 'lookup' && requests.at(-1).headers.get('originator') === 'codex_cli_rs');
+  const agentReplay = await buildFetchChat(agentEnv, { model: 'local-agent' })({ messages: toolHistory.messages, tools: toolHistory.tools });
+  check('内嵌 Agent 工具多轮历史通过严格上游，正文/工具/usage 正常', agentReplay.content === '你好' && agentReplay.toolCalls[0].id === 'call_1' && agentReplay.usage.prompt === 11 && JSON.stringify(requests.at(-1).body.input) === JSON.stringify(mappedTools));
   mock = () => new Response(eventStream([event('response.created', { response: result([]) }), event('error', { message: 'agent stream error' })], { perEvent: true }), { headers: { 'content-type': 'text/event-stream' } });
   const agentError = await buildFetchChat(agentEnv, { model: 'local-agent' })({ messages: chat.messages });
   check('内嵌 Agent 中途 error 可见供现有重试识别', agentError.error.includes('agent stream error') && !agentError.finishReason);

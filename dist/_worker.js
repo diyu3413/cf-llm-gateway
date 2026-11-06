@@ -444,12 +444,16 @@ function normalizeProviderProtocol(value) {
   return value === 'responses' ? 'responses' : 'chat';
 }
 
-function responsesInputContent(content) {
-  if (typeof content === 'string') return [{ type: 'input_text', text: content }];
+function responsesInputContent(content, role = 'user') {
+  const assistant = role === 'assistant';
+  const textType = assistant ? 'output_text' : 'input_text';
+  if (typeof content === 'string') return [{ type: textType, text: content }];
   return (Array.isArray(content) ? content : []).flatMap((part) => {
     if (!part) return [];
-    if (part.type === 'text') return [{ type: 'input_text', text: part.text || '' }];
-    if (part.type === 'image_url' && part.image_url && part.image_url.url) {
+    if (part.type === 'text' || (assistant && ['input_text', 'output_text'].includes(part.type))) return [{ type: textType, text: part.text || '' }];
+    if (assistant && part.type === 'refusal') return [{ type: 'refusal', refusal: part.refusal || '' }];
+    // assistant message 只能包含 output_text/refusal，图片等输入侧部件不回放。
+    if (!assistant && part.type === 'image_url' && part.image_url && part.image_url.url) {
       return [{ type: 'input_image', image_url: part.image_url.url, ...(part.image_url.detail ? { detail: part.image_url.detail } : {}) }];
     }
     return [];
@@ -473,8 +477,11 @@ function chatToResponses(body) {
       continue;
     }
     if (!['user', 'assistant', 'developer'].includes(message.role)) continue;
-    // EasyInputMessage 支持 assistant 历史 + input_text，无需伪造输出 message 的 id/status。
-    const content = responsesInputContent(message.content);
+    // assistant 历史用 output_text/refusal，输入侧角色用 input_text；无需伪造 id/status。
+    const content = responsesInputContent(message.content, message.role);
+    if (message.role === 'assistant' && typeof message.refusal === 'string' && message.refusal && !content.some((p) => p.type === 'refusal' && p.refusal === message.refusal)) {
+      content.push({ type: 'refusal', refusal: message.refusal });
+    }
     if (content.length) input.push({ type: 'message', role: message.role, content });
     if (message.role === 'assistant') {
       for (const call of message.tool_calls || []) {

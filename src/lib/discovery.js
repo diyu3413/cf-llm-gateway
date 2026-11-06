@@ -1,7 +1,8 @@
 // 模型搜索：拿 provider 的 key 去打上游 /models，把能用的模型列出来。
 // 一次搜索 = 1 个外部子请求，不算 Worker 请求数。
 
-import { joinUrl, buildAuthHeaders } from './presets.js';
+import { joinUrl } from './presets.js';
+import { buildUpstreamHeaders } from './client-profiles.js';
 import { guessModelMeta } from './caps.js';
 
 export function normalizeModelList(payload) {
@@ -30,14 +31,14 @@ export function normalizeModelList(payload) {
   return out;
 }
 
-export async function discoverModels(provider, { timeoutMs = 20000 } = {}) {
+export async function discoverModels(provider, { timeoutMs = 20000, clientProfile = 'off' } = {}) {
   const url = joinUrl(provider.baseUrl, 'models');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { Accept: 'application/json', ...buildAuthHeaders(provider) },
+      headers: buildUpstreamHeaders(provider, clientProfile, { scene: 'models', protocol: 'openai' }, { Accept: 'application/json' }),
       signal: controller.signal,
     });
     const text = await res.text();

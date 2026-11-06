@@ -990,6 +990,12 @@ export function uiApp() {
       sw('mapDeveloperRole', 'developer 角色映射成 system', '新版 OpenAI SDK 会把 system 发成 developer，除 OpenAI 外几乎没有兼容接口认它（MiniMax 直接 400）。', s.mapDeveloperRole) +
       visionPicker() +
       '</div>' +
+      '<div class="card"><h3 class="title-m">上游线路指纹鉴权</h3>' +
+      selectField('upstreamClientProfile', '客户端档案', s.upstreamClientProfile || 'off', [
+        ['off', '关闭（默认）'], ['claude-code', 'Claude Code'], ['codex', 'Codex CLI'],
+        ['opencode', 'OpenCode'], ['gemini-cli', 'Gemini CLI'],
+      ], '默认关闭。仅当上游按客户端指纹拦截（例如拉模型时报 unauthorized client detected）时才需要开启。开启后，网关发往上游的模型搜索、测试与对话等请求会带上所选客户端的 HTTP 指纹头；提供商手填 extraHeaders 最后覆盖。只处理 HTTP 头层，不处理 TLS / JA3 指纹校验。伪装客户端身份可能违反个别上游的使用条款，请按需开启。') +
+      '</div>' +
       '<div class="card"><h3 class="title-m">接口</h3>' +
       sw('allowAnonymousModels', '/v1/models 允许匿名访问', '有些客户端会在填 key 之前先拉一次模型列表。除非遇到问题，否则保持关闭。', s.allowAnonymousModels) +
       sw('exposeProviderInList', '模型列表里显示提供商', '在 owned_by 字段里写上提供商名字。', s.exposeProviderInList) +
@@ -1073,6 +1079,13 @@ export function uiApp() {
   }
   function numField(key, label, val, hint) {
     return '<div class="field" style="margin-top:12px"><label for="set-' + key + '">' + esc(label) + '</label><input id="set-' + key + '" type="number" data-set="' + key + '" value="' + esc(String(val)) + '" aria-describedby="hint-' + key + '"><div class="hint" id="hint-' + key + '">' + esc(hint) + '</div></div>';
+  }
+
+  function selectField(key, label, val, options, hint) {
+    return '<div class="field" style="margin-top:12px"><label for="set-' + key + '">' + esc(label) + '</label>' +
+      '<select id="set-' + key + '" data-set="' + key + '" aria-describedby="hint-' + key + '">' + options.map(function (option) {
+        return '<option value="' + esc(option[0]) + '"' + (option[0] === val ? ' selected' : '') + '>' + esc(option[1]) + '</option>';
+      }).join('') + '</select><div class="hint" id="hint-' + key + '">' + esc(hint) + '</div></div>';
   }
 
   // ---------- 优选 IP ----------

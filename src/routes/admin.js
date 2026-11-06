@@ -25,7 +25,8 @@ import {
   redactProvider,
   DEFAULT_SETTINGS,
 } from '../lib/config.js';
-import { PROVIDER_PRESETS, findPreset, joinUrl, buildAuthHeaders } from '../lib/presets.js';
+import { PROVIDER_PRESETS, findPreset, joinUrl } from '../lib/presets.js';
+import { buildUpstreamHeaders, normalizeClientProfile } from '../lib/client-profiles.js';
 import { discoverModels } from '../lib/discovery.js';
 import { guessModelMeta, normalizeCaps } from '../lib/caps.js';
 import { cooldownSnapshot, clearAllFailures, providerOf } from '../lib/chain.js';
@@ -280,7 +281,7 @@ async function discover(env, config, body) {
   if (!provider) return apiError(404, '提供商不存在。');
   if (!provider.baseUrl) return apiError(400, '请先填写 Base URL。');
   if (!provider.apiKey) return apiError(400, '请先填写 API Key。');
-  const result = await discoverModels(provider, { timeoutMs: 20000 });
+  const result = await discoverModels(provider, { timeoutMs: 20000, clientProfile: config.settings.upstreamClientProfile });
   if (!result.ok) return jsonResponse({ ok: false, message: result.message, status: result.status }, { status: 200 });
   const known = new Set(config.models.filter((m) => m.providerId === provider.id).map((m) => m.model));
   return jsonResponse({
@@ -294,7 +295,7 @@ async function testProvider(env, config, body) {
   const provider = resolveProviderForProbe(config, body);
   if (!provider) return apiError(404, '提供商不存在。');
   const started = Date.now();
-  const result = await discoverModels(provider, { timeoutMs: 15000 });
+  const result = await discoverModels(provider, { timeoutMs: 15000, clientProfile: config.settings.upstreamClientProfile });
   return jsonResponse({
     ok: result.ok,
     ms: Date.now() - started,
@@ -422,7 +423,8 @@ async function testModel(env, config, body) {
       : { model: model.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false };
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(provider) },
+      headers: buildUpstreamHeaders(provider, config.settings.upstreamClientProfile,
+        { scene: 'chat', protocol: 'openai', model: model.model }, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -477,6 +479,7 @@ async function saveSettings(env, config, body) {
   if (error) return apiError(400, error, 'invalid_request_error', 'invalid_vision_model');
   config.settings = {
     ...config.settings,
+    upstreamClientProfile: normalizeClientProfile(s.upstreamClientProfile),
     visionModelId,
     strictModelRouting: Boolean(s.strictModelRouting),
     rewriteModelName: s.rewriteModelName !== false,

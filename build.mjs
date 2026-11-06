@@ -16,6 +16,7 @@ const ORDER = [
   'src/lib/crypto.js',
   'src/lib/http.js',
   'src/lib/presets.js',
+  'src/lib/client-profiles.js',
   'src/lib/caps.js',
   'src/lib/config.js',
   'src/lib/usage.js',

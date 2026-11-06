@@ -553,6 +553,28 @@ await dlg.querySelector('#dlgOk').click();
 ok('Invalid imported vision setting stays in accessible import dialog', dialog() === dlg && dlg.querySelector('#dlgStatus').textContent.includes('没有视觉能力') && dlg.querySelector('#dlgStatus').classList.contains('error'));
 dlg.dismiss(); responders.delete('import'); STATE.config = initialConfig;
 
+console.log('\n[7] Upstream client profile string selector and save/readback');
+await pick('#reloadBtn').click(); goTab('settings');
+let profileSelect = pick('#set-upstreamClientProfile');
+ok('Client profile picker defaults off for legacy settings', profileSelect.value === 'off');
+ok('Client profile picker lists exactly five values', profileSelect.querySelectorAll('option').map((el) => el.value).join(',') === 'off,claude-code,codex,opencode,gemini-cli');
+ok('Client profile field has label and descriptive hint', Boolean(pick('label[for="set-upstreamClientProfile"]')) && profileSelect.getAttribute('aria-describedby') === 'hint-upstreamClientProfile');
+ok('Client profile hint describes opt-in, HTTP-only scope and terms', ['默认关闭', 'unauthorized client detected', 'HTTP', '不处理 TLS / JA3', '使用条款', '按需开启'].every((text) => pick('#hint-upstreamClientProfile').textContent.includes(text)));
+responders.set('settings/save', (options) => {
+  const settings = JSON.parse(options.body).settings;
+  STATE.config.settings = { ...STATE.config.settings, ...settings };
+  return jsonRes({ ok: true, settings: STATE.config.settings });
+});
+for (const profile of ['claude-code', 'codex', 'opencode', 'gemini-cli', 'off']) {
+  profileSelect = pick('#set-upstreamClientProfile'); profileSelect.value = profile;
+  pick('#set-maxAttempts').value = '8';
+  await pick('#saveSet').click(); await settle();
+  const saved = calls.filter((c) => c.path === 'settings/save').at(-1).body.settings;
+  ok(profile + ' serializes string without Number/NaN/null', saved.upstreamClientProfile === profile && typeof saved.upstreamClientProfile === 'string' && saved.maxAttempts === 8 && typeof saved.trackUsage === 'boolean');
+  ok(profile + ' refresh reads saved string and selects the same option', pick('#set-upstreamClientProfile').value === profile);
+}
+responders.delete('settings/save'); STATE.config = initialConfig;
+
 writeFileSync('/tmp/ui-panes.json', JSON.stringify(seen, null, 2));
 globalThis.setTimeout = nativeSetTimeout;
 console.log('\nPassed ' + pass + ', failed ' + fail + '\n');

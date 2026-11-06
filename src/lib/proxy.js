@@ -1,6 +1,7 @@
 // 转发核心。
 
-import { joinUrl, buildAuthHeaders } from './presets.js';
+import { joinUrl } from './presets.js';
+import { buildUpstreamHeaders } from './client-profiles.js';
 import { buildCandidates, providerOf, markFailure, clearFailure, getCooldown } from './chain.js';
 import { jsonResponse, apiError, CORS_HEADERS } from './http.js';
 import { recordUsage, meterBody, estimateTokens, estimateFromCounts } from './usage.js';
@@ -288,11 +289,11 @@ async function forwardOnce({ provider, model, path, body, headerTimeoutMs, setti
     }
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: body.stream ? 'text/event-stream' : 'application/json',
-        ...buildAuthHeaders(provider),
-      },
+      headers: buildUpstreamHeaders(provider, settings && settings.upstreamClientProfile,
+        { scene: 'chat', protocol: 'openai', model: outgoing.model }, {
+          'Content-Type': 'application/json',
+          Accept: body.stream ? 'text/event-stream' : 'application/json',
+        }),
       // 辅助视觉请求固定使用独立 body，模型覆盖不能删除图片或改成流式/工具调用。
       body: JSON.stringify(outgoing),
       signal: controller.signal,

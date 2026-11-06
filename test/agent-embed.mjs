@@ -90,7 +90,7 @@ function mockUpstream(handler) {
   globalThis.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input.url;
     if (!url.includes('upstream.test')) return realFetch(input, init);
-    upstreamCalls.push({ url, body: init && init.body ? JSON.parse(init.body) : null });
+    upstreamCalls.push({ url, headers: new Headers(init && init.headers), body: init && init.body ? JSON.parse(init.body) : null });
     return handler(url, init);
   };
 }
@@ -184,6 +184,16 @@ console.log('\n[4] 失败路径');
     threw = e.message;
   }
   ok('空配置抛引导错误', threw.includes('没有任何可用模型'), threw);
+}
+
+console.log('\n[5] 内嵌 Agent 继承网关客户端指纹');
+{
+  const config = configWith([model('m-profile', 'p-profile', 'profile', 'upstream-profile')], [provider('p-profile', 'http://upstream.test/v1')]);
+  config.settings.upstreamClientProfile = 'codex';
+  mockUpstream(() => sseResponse(['data: ' + JSON.stringify(chunk({ content: 'fingerprint' })), 'data: [DONE]']));
+  const parsed = await buildFetchChat(envWith(config), SETTINGS)({ messages: [{ role: 'user', content: 'ping' }] });
+  const headers = upstreamCalls[0].headers;
+  ok('内嵌 runChain → forwardOnce 带 Codex 档案', parsed.content === 'fingerprint' && headers.get('user-agent') === 'codex_cli_rs/0.160.0 (Linux; x64)' && headers.get('originator') === 'codex_cli_rs' && headers.get('version') === '0.160.0');
 }
 
 globalThis.fetch = realFetch;

@@ -362,6 +362,81 @@ function buildAuthHeaders(provider) {
   return headers;
 }
 
+// ---------- src/lib/client-profiles.js ----------
+// 上游 HTTP 头层客户端档案；与首页 disguise 无关，不改变 TLS/JA3。
+
+// 依据（2026-11-06）：本机 claude --version / codex --version、Node v22.23.3；
+// Anthropic JS SDK 0.129.0（本机 dsh 依赖）的 detect-platform / client 默认头。
+const CLIENT_PROFILE_VERSIONS = Object.freeze({
+  claudeCode: '2.1.288',
+  anthropicSdk: '0.129.0',
+  node: 'v22.0.0', // 固定本机 Node 大版本，不读取 Worker 的运行时信息
+  codex: '0.160.0',
+  opencode: '1.0', // 2026-11-06：用户提供的第三方桥接实测只认 opencode/1.0
+  geminiCli: '0.28.0', // 2026-11-06：本批指定的 GeminiCLI UA 格式
+});
+const CLAUDE_CODE_BETA = 'claude-code-20250219,interleaved-thinking-2025-05-14';
+const GEMINI_CLI_UA_PREFIX = 'GeminiCLI/' + CLIENT_PROFILE_VERSIONS.geminiCli + '/';
+
+const CLIENT_PROFILES = Object.freeze({
+  off: Object.freeze({}),
+  'claude-code': Object.freeze({
+    'User-Agent': 'claude-cli/' + CLIENT_PROFILE_VERSIONS.claudeCode + ' (external, cli)',
+    'x-app': 'cli',
+    'X-Stainless-Lang': 'js',
+    'X-Stainless-Package-Version': CLIENT_PROFILE_VERSIONS.anthropicSdk,
+    'X-Stainless-Runtime': 'node',
+    'X-Stainless-Runtime-Version': CLIENT_PROFILE_VERSIONS.node,
+    'X-Stainless-OS': 'Linux',
+    'X-Stainless-Arch': 'x64',
+    'X-Stainless-Timeout': '600', // SDK 默认 10 分钟，单位秒；不改变网关实际超时
+    'X-Stainless-Retry-Count': '0',
+  }),
+  codex: Object.freeze({
+    originator: 'codex_cli_rs',
+    'User-Agent': 'codex_cli_rs/' + CLIENT_PROFILE_VERSIONS.codex + ' (Linux; x64)',
+    version: CLIENT_PROFILE_VERSIONS.codex,
+  }),
+  opencode: Object.freeze({ 'User-Agent': 'opencode/' + CLIENT_PROFILE_VERSIONS.opencode }),
+  'gemini-cli': Object.freeze({ 'User-Agent': GEMINI_CLI_UA_PREFIX + 'default (linux; x64)' }),
+});
+const CLAUDE_CODE_ANTHROPIC_HEADERS = Object.freeze({
+  'anthropic-version': '2023-06-01',
+  'anthropic-beta': CLAUDE_CODE_BETA,
+});
+
+function normalizeClientProfile(id) {
+  return typeof id === 'string' && Object.prototype.hasOwnProperty.call(CLIENT_PROFILES, id) ? id : 'off';
+}
+
+// scene: models（无模型名）| chat；protocol 指上游协议，不是客户端入口或鉴权方式。
+// 本网关现有上游都走 OpenAI 兼容层，包括 Anthropic 入口的桥接和 x-api-key 鉴权。
+function getClientProfileHeaders(id, { scene = 'chat', protocol = 'openai', model = '' } = {}) {
+  const profile = normalizeClientProfile(id);
+  const headers = { ...CLIENT_PROFILES[profile] };
+  if (profile === 'claude-code' && protocol === 'anthropic') Object.assign(headers, CLAUDE_CODE_ANTHROPIC_HEADERS);
+  if (profile === 'gemini-cli' && scene === 'chat' && typeof model === 'string' && model) {
+    // 模型名可能来自手填/导入；编码后不会把换行或非 ASCII 字符塞进 HTTP 头。
+    headers['User-Agent'] = GEMINI_CLI_UA_PREFIX + encodeURIComponent(model) + ' (linux; x64)';
+  }
+  return headers;
+}
+
+function buildUpstreamHeaders(provider, profile, options, defaults = {}) {
+  // 关闭时直接复用原实现，包括原来的大小写、顺序与 extraHeaders 行为。
+  if (normalizeClientProfile(profile) === 'off') return { ...defaults, ...buildAuthHeaders(provider) };
+  const headers = new Headers(defaults);
+  for (const [k, v] of Object.entries(buildAuthHeaders({ ...provider, extraHeaders: null }))) headers.set(k, v);
+  for (const [k, v] of Object.entries(getClientProfileHeaders(profile, options))) headers.set(k, v);
+  // 鉴权 < 指纹 < 用户头；Headers.set 保证大小写不同也是真覆盖，不是逗号拼接。
+  if (provider.extraHeaders && typeof provider.extraHeaders === 'object') {
+    for (const [k, v] of Object.entries(provider.extraHeaders)) {
+      if (k && typeof v === 'string') headers.set(k, v);
+    }
+  }
+  return Object.fromEntries(headers);
+}
+
 // ---------- src/lib/caps.js ----------
 // 能力标注。
 // 现实问题：OpenAI 的 /v1/models 只返回 id，几乎没有厂商在里面给出模态信息。
@@ -449,6 +524,7 @@ const DEFAULT_SETTINGS = {
   allowAnonymousModels: false, // /v1/models 是否允许不带 key 访问
   logErrors: true,
   mapDeveloperRole: true, // 把 role:developer 映射成 system，多数兼容接口不认前者
+  upstreamClientProfile: 'off', // 上游 HTTP 头层客户端指纹；默认不添加
   visionModelId: '', // 外部图片请求的辅助视觉模型内部 ID；空字符串 = 关闭
   peekStreamErrors: true, // 流式响应先看一眼首块，识破 200 但错误藏在流里的情况
   trackUsage: true, // 按网关密钥记调用次数与 token 数
@@ -1324,14 +1400,14 @@ function normalizeModelList(payload) {
   return out;
 }
 
-async function discoverModels(provider, { timeoutMs = 20000 } = {}) {
+async function discoverModels(provider, { timeoutMs = 20000, clientProfile = 'off' } = {}) {
   const url = joinUrl(provider.baseUrl, 'models');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       method: 'GET',
-      headers: { Accept: 'application/json', ...buildAuthHeaders(provider) },
+      headers: buildUpstreamHeaders(provider, clientProfile, { scene: 'models', protocol: 'openai' }, { Accept: 'application/json' }),
       signal: controller.signal,
     });
     const text = await res.text();
@@ -2017,11 +2093,11 @@ async function forwardOnce({ provider, model, path, body, headerTimeoutMs, setti
     }
     const res = await fetch(url, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: body.stream ? 'text/event-stream' : 'application/json',
-        ...buildAuthHeaders(provider),
-      },
+      headers: buildUpstreamHeaders(provider, settings && settings.upstreamClientProfile,
+        { scene: 'chat', protocol: 'openai', model: outgoing.model }, {
+          'Content-Type': 'application/json',
+          Accept: body.stream ? 'text/event-stream' : 'application/json',
+        }),
       // 辅助视觉请求固定使用独立 body，模型覆盖不能删除图片或改成流式/工具调用。
       body: JSON.stringify(outgoing),
       signal: controller.signal,
@@ -3838,6 +3914,12 @@ function uiApp() {
       sw('mapDeveloperRole', 'developer 角色映射成 system', '新版 OpenAI SDK 会把 system 发成 developer，除 OpenAI 外几乎没有兼容接口认它（MiniMax 直接 400）。', s.mapDeveloperRole) +
       visionPicker() +
       '</div>' +
+      '<div class="card"><h3 class="title-m">上游线路指纹鉴权</h3>' +
+      selectField('upstreamClientProfile', '客户端档案', s.upstreamClientProfile || 'off', [
+        ['off', '关闭（默认）'], ['claude-code', 'Claude Code'], ['codex', 'Codex CLI'],
+        ['opencode', 'OpenCode'], ['gemini-cli', 'Gemini CLI'],
+      ], '默认关闭。仅当上游按客户端指纹拦截（例如拉模型时报 unauthorized client detected）时才需要开启。开启后，网关发往上游的模型搜索、测试与对话等请求会带上所选客户端的 HTTP 指纹头；提供商手填 extraHeaders 最后覆盖。只处理 HTTP 头层，不处理 TLS / JA3 指纹校验。伪装客户端身份可能违反个别上游的使用条款，请按需开启。') +
+      '</div>' +
       '<div class="card"><h3 class="title-m">接口</h3>' +
       sw('allowAnonymousModels', '/v1/models 允许匿名访问', '有些客户端会在填 key 之前先拉一次模型列表。除非遇到问题，否则保持关闭。', s.allowAnonymousModels) +
       sw('exposeProviderInList', '模型列表里显示提供商', '在 owned_by 字段里写上提供商名字。', s.exposeProviderInList) +
@@ -3921,6 +4003,13 @@ function uiApp() {
   }
   function numField(key, label, val, hint) {
     return '<div class="field" style="margin-top:12px"><label for="set-' + key + '">' + esc(label) + '</label><input id="set-' + key + '" type="number" data-set="' + key + '" value="' + esc(String(val)) + '" aria-describedby="hint-' + key + '"><div class="hint" id="hint-' + key + '">' + esc(hint) + '</div></div>';
+  }
+
+  function selectField(key, label, val, options, hint) {
+    return '<div class="field" style="margin-top:12px"><label for="set-' + key + '">' + esc(label) + '</label>' +
+      '<select id="set-' + key + '" data-set="' + key + '" aria-describedby="hint-' + key + '">' + options.map(function (option) {
+        return '<option value="' + esc(option[0]) + '"' + (option[0] === val ? ' selected' : '') + '>' + esc(option[1]) + '</option>';
+      }).join('') + '</select><div class="hint" id="hint-' + key + '">' + esc(hint) + '</div></div>';
   }
 
   // ---------- 优选 IP ----------
@@ -4970,7 +5059,7 @@ async function discover(env, config, body) {
   if (!provider) return apiError(404, '提供商不存在。');
   if (!provider.baseUrl) return apiError(400, '请先填写 Base URL。');
   if (!provider.apiKey) return apiError(400, '请先填写 API Key。');
-  const result = await discoverModels(provider, { timeoutMs: 20000 });
+  const result = await discoverModels(provider, { timeoutMs: 20000, clientProfile: config.settings.upstreamClientProfile });
   if (!result.ok) return jsonResponse({ ok: false, message: result.message, status: result.status }, { status: 200 });
   const known = new Set(config.models.filter((m) => m.providerId === provider.id).map((m) => m.model));
   return jsonResponse({
@@ -4984,7 +5073,7 @@ async function testProvider(env, config, body) {
   const provider = resolveProviderForProbe(config, body);
   if (!provider) return apiError(404, '提供商不存在。');
   const started = Date.now();
-  const result = await discoverModels(provider, { timeoutMs: 15000 });
+  const result = await discoverModels(provider, { timeoutMs: 15000, clientProfile: config.settings.upstreamClientProfile });
   return jsonResponse({
     ok: result.ok,
     ms: Date.now() - started,
@@ -5112,7 +5201,8 @@ async function testModel(env, config, body) {
       : { model: model.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 1, stream: false };
     const res = await fetch(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...buildAuthHeaders(provider) },
+      headers: buildUpstreamHeaders(provider, config.settings.upstreamClientProfile,
+        { scene: 'chat', protocol: 'openai', model: model.model }, { 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
       signal: controller.signal,
     });
@@ -5167,6 +5257,7 @@ async function saveSettings(env, config, body) {
   if (error) return apiError(400, error, 'invalid_request_error', 'invalid_vision_model');
   config.settings = {
     ...config.settings,
+    upstreamClientProfile: normalizeClientProfile(s.upstreamClientProfile),
     visionModelId,
     strictModelRouting: Boolean(s.strictModelRouting),
     rewriteModelName: s.rewriteModelName !== false,

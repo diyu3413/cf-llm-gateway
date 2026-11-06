@@ -45,11 +45,16 @@ export function chatToResponses(body) {
   }
   const out = { model: body.model, input, store: body.store ?? false };
   if (instructions.length) out.instructions = instructions.join('\n\n');
-  for (const key of ['temperature', 'top_p', 'stream', 'parallel_tool_calls']) {
+  for (const key of ['stream', 'parallel_tool_calls']) {
     if (body[key] != null) out[key] = body[key];
   }
+  // Responses 硬性范围：temperature [0, 2]、top_p [0, 1]；仅在桥接层钳制。
+  for (const [key, max] of [['temperature', 2], ['top_p', 1]]) {
+    if (body[key] != null) out[key] = Math.min(max, Math.max(0, body[key]));
+  }
   const max = body.max_completion_tokens ?? body.max_tokens;
-  if (max != null) out.max_output_tokens = max;
+  // Responses 的 token 上限至少为 16，Chat 探针仍可使用 max_tokens: 1。
+  if (max != null) out.max_output_tokens = Math.max(16, max);
   if (Array.isArray(body.tools)) {
     out.tools = body.tools.filter((t) => t && t.type === 'function' && t.function).map((t) => {
       const f = t.function;

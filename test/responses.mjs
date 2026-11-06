@@ -57,6 +57,14 @@ let mock = (request) => {
   if (request.url.endsWith('/models')) return json({ data: [{ id: 'responses-model' }] });
   if (!request.url.endsWith('/responses')) return json({ error: { message: '只支持 /responses', type: 'invalid_request_error' } }, 400);
   assert.ok(request.body.input && !request.body.messages && !request.body.max_tokens);
+  if (request.body.max_output_tokens != null && request.body.max_output_tokens < 16) {
+    return json({ error: { message: "Invalid 'max_output_tokens': integer below minimum value. Expected a value >= 16, but got " + request.body.max_output_tokens + ' instead.', type: 'invalid_request_error' } }, 400);
+  }
+  for (const [key, max] of [['temperature', 2], ['top_p', 1]]) {
+    if (request.body[key] != null && (request.body[key] < 0 || request.body[key] > max)) {
+      return json({ error: { message: key + ' out of range [0, ' + max + ']', type: 'invalid_request_error' } }, 400);
+    }
+  }
   return request.body.stream ? new Response(eventStream(completedEvents()), { headers: { 'content-type': 'text/event-stream' } }) : json(result([message('你好'), functionItem()]));
 };
 const realFetch = globalThis.fetch;
@@ -105,7 +113,20 @@ try {
   const dropped = chatToResponses({ ...body, ...Object.fromEntries(discarded.map((p) => [p, 'not supported'])) });
   for (const param of discarded) check('不支持的参数丢弃：' + param, !Object.hasOwn(dropped, param));
   check('内置工具不透传', chatToResponses({ ...body, tools: [{ type: 'web_search_preview' }] }).tools.length === 0);
-  check('max_tokens 单独映射，stream false 保留', chatToResponses({ model: 'm', messages: [], max_tokens: 9, stream: false }).max_output_tokens === 9 && chatToResponses({ messages: [], stream: false }).stream === false);
+  check('max_tokens 单独映射并钳制下限，stream false 保留', chatToResponses({ model: 'm', messages: [], max_tokens: 9, stream: false }).max_output_tokens === 16 && chatToResponses({ messages: [], stream: false }).stream === false);
+  for (const max of [0, 1, 15, 16, 100]) {
+    check('max_tokens 下限/边界/正常值：' + max, chatToResponses({ ...chat, max_tokens: max }).max_output_tokens === Math.max(16, max));
+  }
+  check('max_completion_tokens 小值仍优先并钳制，不回退 max_tokens', chatToResponses({ ...chat, max_tokens: 100, max_completion_tokens: 1 }).max_output_tokens === 16);
+  check('max_completion_tokens 正常值保留', chatToResponses({ ...chat, max_completion_tokens: 100 }).max_output_tokens === 100);
+  check('未传 token 上限时不生成 max_output_tokens 字段', !Object.hasOwn(chatToResponses(chat), 'max_output_tokens'));
+  check('null token 上限不生成字段，null 新字段回退 max_tokens', !Object.hasOwn(chatToResponses({ ...chat, max_tokens: null, max_completion_tokens: null }), 'max_output_tokens') && chatToResponses({ ...chat, max_completion_tokens: null, max_tokens: 1 }).max_output_tokens === 16);
+  for (const [key, max] of [['temperature', 2], ['top_p', 1]]) {
+    for (const value of [-1, 0, 0.5, max, max + 1]) {
+      check(key + ' 范围/边界/正常值：' + value, chatToResponses({ ...chat, [key]: value })[key] === Math.min(max, Math.max(0, value)));
+    }
+    check(key + ' 未传/null 时不生成字段', !Object.hasOwn(chatToResponses(chat), key) && !Object.hasOwn(chatToResponses({ ...chat, [key]: null }), key));
+  }
   check('显式 strict true 保留', chatToResponses({ ...body, tools: [{ type: 'function', function: { name: 'f', parameters: {}, strict: true } }] }).tools[0].strict === true);
   check('纯工具 assistant null 不生成空 message', chatToResponses({ messages: [{ role: 'assistant', content: null, tool_calls: [{ id: 'c', type: 'function', function: { name: 'f', arguments: '{}' } }] }] }).input[0].type === 'function_call');
 
@@ -181,6 +202,23 @@ try {
   check('自定义头/CORS/网关元数据保留', res.headers.get('x-mock') === 'responses' && res.headers.get('X-Gateway-Provider') === 'Responses Only' && res.headers.has('access-control-allow-origin'));
   const usageRow = (await admin('state')).usage.keys[0];
   check('非流式用量用映射真值', usageRow.prompt === 11 && usageRow.completion === 7);
+  for (const [label, params, expected] of [
+    ['max_tokens=1', { max_tokens: 1 }, 16],
+    ['max_tokens=100', { max_tokens: 100 }, 100],
+    ['max_completion_tokens=1 优先', { max_tokens: 100, max_completion_tokens: 1 }, 16],
+    ['未传 token 上限', {}, undefined],
+  ]) {
+    res = await call('/v1/chat/completions', { ...chat, ...params }); await res.text(); req = requests.at(-1);
+    check('模拟上游收到正确 token 上限：' + label, res.status === 200 && req.url.endsWith('/responses') && (expected === undefined ? !Object.hasOwn(req.body, 'max_output_tokens') : req.body.max_output_tokens === expected));
+  }
+  for (const [params, expected] of [
+    [{ temperature: -1, top_p: 2 }, { temperature: 0, top_p: 1 }],
+    [{ temperature: 3, top_p: -1 }, { temperature: 2, top_p: 0 }],
+    [{ temperature: 0.7, top_p: 0.9 }, { temperature: 0.7, top_p: 0.9 }],
+  ]) {
+    res = await call('/v1/chat/completions', { ...chat, ...params }); await res.text(); req = requests.at(-1);
+    check('模拟上游收到合法采样参数：' + JSON.stringify(params), res.status === 200 && req.body.temperature === expected.temperature && req.body.top_p === expected.top_p);
+  }
   res = await call('/v1/chat/completions', { ...chat, stream: true });
   let raw = await res.text(); const parsed = await consumeOpenAIStream(new Response(raw).body);
   check('路由流式正文/tool 参数/usage/DONE', parsed.content === '你好' && parsed.toolCalls[0].function.arguments === '{"q":"中文"}' && parsed.finishReason === 'tool_calls' && parsed.usage.prompt === 11 && raw.endsWith('data: [DONE]\n\n'));
@@ -196,7 +234,7 @@ try {
   for (const action of ['models/test', 'providers/test']) {
     const probe = await admin(action, { id: action === 'models/test' ? model.id : provider.id });
     req = requests.at(-1);
-    check(action + ' 请求 Responses 并翻译判定', probe.ok && req.url.endsWith('/responses') && req.body.max_output_tokens === 1 && req.body.input[0].content[0].text === 'ping');
+    check(action + ' 请求 Responses 并翻译判定（探针下限 16）', probe.ok && req.url.endsWith('/responses') && req.body.max_output_tokens === 16 && req.body.input[0].content[0].text === 'ping');
   }
   const savedMock = mock;
   mock = () => json(result([], { status: 'failed', error: { message: 'probe failed' } }));
@@ -259,6 +297,14 @@ try {
   res = await call('/v1/chat/completions', chat); const bridgedError = await res.json();
   check('上游 400 保留既有 403/details 包装', res.status === 403 && bridgedError.error.code === 'all_failed' && bridgedError.error.details[0].status === 400 && bridgedError.error.details[0].error === upstreamError);
   await admin('providers/save', { provider: { ...provider, protocol: 'chat' } });
+  mock = (r) => r.url.endsWith('/models') ? json({ data: [{ id: 'responses-model' }] }) : json({ model: 'responses-model', choices: [{ message: { role: 'assistant', content: 'pong' } }] });
+  const chatProbe = await admin('models/test', { id: model.id }); req = requests.at(-1);
+  check('models/test chat 探针仍 max_tokens=1，不生成 max_output_tokens', chatProbe.ok && req.url.endsWith('/chat/completions') && req.body.max_tokens === 1 && !Object.hasOwn(req.body, 'max_output_tokens'));
+  const chatProviderProbe = await admin('providers/test', { id: provider.id });
+  check('providers/test chat 连通检查仍只走 /models', chatProviderProbe.ok && requests.at(-1).url.endsWith('/models') && requests.at(-1).body === null);
+  res = await call('/v1/chat/completions', { ...chat, max_tokens: 1, temperature: 3, top_p: -1 }); await res.text(); req = requests.at(-1);
+  check('chat 路径不执行 Responses 钳制', res.status === 200 && req.url.endsWith('/chat/completions') && req.body.max_tokens === 1 && req.body.temperature === 3 && req.body.top_p === -1 && !Object.hasOwn(req.body, 'max_output_tokens'));
+  mock = () => new Response(upstreamError, { status: 400 });
   res = await call('/v1/chat/completions', chat); const chatError = await res.json();
   check('400 与旧 chat 路径状态/体语义一致', res.status === 403 && chatError.error.type === bridgedError.error.type && chatError.error.details[0].status === bridgedError.error.details[0].status && chatError.error.details[0].error === bridgedError.error.details[0].error);
   for (const invalid of [undefined, null, 'bogus', 'Responses', ['responses'], {}, 1]) {

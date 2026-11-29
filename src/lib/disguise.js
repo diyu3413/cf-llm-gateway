@@ -5,14 +5,39 @@
 //
 // 几个设计取舍：
 //  - 只代理根路径这一个页面，不做通用反代 —— Cloudflare 服务条款不允许把 Workers 当开放代理。
-//  - 注入 <base href="目标站点/">，页面里的图片/CSS/JS 由浏览器直接去目标站点取，
-//    不经过 Worker，所以伪装本身只花 1 次请求，不会拖累免费额度。
-//  - 回源结果走边缘缓存（cacheTtl 30 分钟），对外再挂 10 分钟 Cache-Control，
-//    重复访问大多命中缓存，连 Worker 都不用醒。
-//  - 一律不透传目标站点的 Set-Cookie 和 CSP，避免把别人的 cookie 写到你的域名下。
+//  - 注入 <base href="目标站点/">，页面里的图片/CSS/字体由浏览器直接去目标站点取。
+//    首页仅保留静态展示：脚本、表单、fetch/WebSocket、嵌套页面和插件均禁用，搜索等交互会失效。
+//  - 回源缓存（cacheTtl 30 分钟）减少重复下载；每次进入 Worker 仍计入调用次数。
+//  - 不透传目标站点的 Set-Cookie/CSP，改用网关自己的响应头 CSP sandbox：
+//    不给 allow-scripts / allow-forms / allow-same-origin，避免不可信页面借同源 Cookie 写管理接口。
+//    这不是只加 sandbox allow-scripts 的不完整隔离；form-action / connect-src 也明确关闭。
 
 const OFF_VALUES = new Set(['off', 'none', 'no', 'false', '0', 'self', 'local', 'landing', 'disable', 'disabled']);
 const DEFAULT_TARGET = 'https://www.bing.com/';
+
+function disguiseHeaders(targetOrigin = '', request) {
+  let gatewayOrigin = '';
+  try { gatewayOrigin = new URL(request.url).origin; } catch { /* 无合法请求地址则不放开外源。 */ }
+  // 只允许明确的外部目标资源，不用 https: 通配符；恶意 img/CSS 不能借网关 Cookie GET 管理接口。
+  const assets = gatewayOrigin && targetOrigin && targetOrigin !== gatewayOrigin ? targetOrigin : '';
+  const directives = [
+    'sandbox', "default-src 'none'", "script-src 'none'", "form-action 'none'",
+    "connect-src 'none'", "frame-src 'none'", "child-src 'none'", "worker-src 'none'",
+    "object-src 'none'", "media-src 'none'", "manifest-src 'none'", "frame-ancestors 'none'",
+    "style-src 'unsafe-inline'" + (assets ? ' ' + assets : ''),
+    'img-src data:' + (assets ? ' ' + assets : ''),
+    'font-src data:' + (assets ? ' ' + assets : ''),
+    'base-uri ' + (assets || "'none'"),
+  ];
+  return new Headers({
+    'Content-Security-Policy': directives.join('; '),
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'X-Frame-Options': 'DENY',
+    'X-Robots-Tag': 'noindex, nofollow',
+    'Cache-Control': 'public, max-age=600',
+  });
+}
 
 /** 返回要伪装的目标 URL；返回 null 表示关闭伪装、显示网关自带落地页。 */
 export function disguiseTarget(env) {
@@ -62,10 +87,13 @@ function neutralPage(hostname) {
 
 /** 伪装页面的 404：不暴露任何网关信息。 */
 export function neutralNotFound() {
+  const headers = disguiseHeaders();
+  headers.set('Content-Type', 'text/html; charset=utf-8');
+  headers.set('Cache-Control', 'no-store');
   return new Response(
     '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>404 Not Found</title></head>' +
       '<body><h1>404 Not Found</h1></body></html>',
-    { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8', 'X-Robots-Tag': 'noindex' } }
+    { status: 404, headers }
   );
 }
 
@@ -82,13 +110,13 @@ export async function serveDisguise(target, request) {
     origin = u.origin;
     hostname = u.hostname;
   } catch {
-    return new Response(neutralPage(''), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    const headers = disguiseHeaders('', request);
+    headers.set('Content-Type', 'text/html; charset=utf-8');
+    headers.set('Cache-Control', 'no-store');
+    return new Response(method === 'HEAD' ? null : neutralPage(''), { status: 200, headers });
   }
 
-  const headers = new Headers({
-    'Cache-Control': 'public, max-age=600',
-    'X-Robots-Tag': 'noindex, nofollow',
-  });
+  const headers = disguiseHeaders(origin, request);
 
   try {
     const upstream = await fetch(target, {

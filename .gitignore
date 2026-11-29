@@ -1,4 +1,8 @@
 node_modules/
+# 旧单文件拷贝不再发布；唯一 Pages 产物为受 CI 校验的 dist/_worker.js。
+/_worker.js
+/dist/worker.js
+/dist/_worker.zip
 .wrangler/
 .dev.vars
 .env

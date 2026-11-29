@@ -7,6 +7,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { deflateRawSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -15,10 +16,20 @@ const here = dirname(fileURLToPath(import.meta.url));
 const ORDER = [
   'src/lib/crypto.js',
   'src/lib/http.js',
+  'src/lib/public-endpoints.js',
+  'src/lib/gateway-traffic.js',
   'src/lib/presets.js',
   'src/lib/client-profiles.js',
   'src/lib/responses-bridge.js',
+  'src/lib/responses-client.js',
   'src/lib/caps.js',
+  'src/lib/context-window.js',
+  'src/lib/gemini-tools.js',
+  'src/lib/gemini-images.js',
+  'src/lib/gemini.js',
+  'src/lib/providers.js',
+  'src/lib/context-registry.js',
+  'src/lib/workers-ai.js',
   'src/lib/config.js',
   'src/lib/usage.js',
   'src/lib/disguise.js',
@@ -27,6 +38,11 @@ const ORDER = [
   'src/lib/chain.js',
   'src/lib/vision.js',
   'src/lib/proxy.js',
+  'src/lib/media-http.js',
+  'src/lib/multipart.js',
+  'src/lib/image-generation.js',
+  'src/lib/image-edits.js',
+  'src/lib/audio-transcription.js',
   'src/ui/tokens.js',
   'src/ui/css.js',
   'src/ui/app.js',
@@ -60,10 +76,7 @@ const banner = `/**
 const chunks = ORDER.map((f) => transform(readFileSync(join(here, f), 'utf8'), f));
 const bundle = banner + chunks.join('\n');
 
-mkdirSync(join(here, 'dist'), { recursive: true });
-writeFileSync(join(here, 'dist/_worker.js'), bundle);
-
-// 顺手做几项健全性检查，避免拼出一个静默坏掉的包。
+// 先做健全性检查；失败时不覆盖上一份可用产物。
 const problems = [];
 if (/^import\s/m.test(bundle)) problems.push('产物里还有残留的 import 语句');
 if ((bundle.match(/^export default/gm) || []).length !== 1) problems.push('必须且只能有一个 export default');
@@ -73,4 +86,26 @@ if (problems.length) {
   process.exit(1);
 }
 
+mkdirSync(join(here, 'dist'), { recursive: true });
+writeFileSync(join(here, 'dist/_worker.js'), bundle);
 console.log('dist/_worker.js  ' + (bundle.length / 1024).toFixed(1) + ' KB  ' + bundle.split('\n').length + ' 行');
+
+// Deterministic ZIP, one entry; downloadable archive and source always update together.
+const zipName = Buffer.from('_worker.js'), zipData = Buffer.from(bundle);
+let zipCrc = 0xffffffff;
+for (const byte of zipData) {
+  zipCrc ^= byte;
+  for (let bit = 0; bit < 8; bit++) zipCrc = (zipCrc >>> 1) ^ ((zipCrc & 1) ? 0xedb88320 : 0);
+}
+zipCrc = (zipCrc ^ 0xffffffff) >>> 0;
+const zipCompressed = deflateRawSync(zipData, { level: 9 });
+const zipLocal = Buffer.alloc(30), zipCentral = Buffer.alloc(46), zipEnd = Buffer.alloc(22);
+zipLocal.writeUInt32LE(0x04034b50); zipLocal.writeUInt16LE(20, 4); zipLocal.writeUInt16LE(8, 8);
+zipLocal.writeUInt16LE(33, 12);
+zipLocal.writeUInt32LE(zipCrc, 14); zipLocal.writeUInt32LE(zipCompressed.length, 18); zipLocal.writeUInt32LE(zipData.length, 22); zipLocal.writeUInt16LE(zipName.length, 26);
+zipCentral.writeUInt32LE(0x02014b50); zipCentral.writeUInt16LE(20, 4); zipCentral.writeUInt16LE(20, 6); zipCentral.writeUInt16LE(8, 10); zipCentral.writeUInt16LE(33, 14);
+zipCentral.writeUInt32LE(zipCrc, 16); zipCentral.writeUInt32LE(zipCompressed.length, 20); zipCentral.writeUInt32LE(zipData.length, 24); zipCentral.writeUInt16LE(zipName.length, 28);
+zipEnd.writeUInt32LE(0x06054b50); zipEnd.writeUInt16LE(1, 8); zipEnd.writeUInt16LE(1, 10);
+zipEnd.writeUInt32LE(zipCentral.length + zipName.length, 12); zipEnd.writeUInt32LE(zipLocal.length + zipName.length + zipCompressed.length, 16);
+writeFileSync(join(here, 'dist/_worker.zip'), Buffer.concat([zipLocal, zipName, zipCompressed, zipCentral, zipName, zipEnd]));
+console.log('dist/_worker.zip  deterministic archive updated');

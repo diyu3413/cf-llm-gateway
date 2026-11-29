@@ -7,18 +7,12 @@
 // 覆盖范围：文本、图片输入、system、tools / tool_use / tool_result、流式。
 // 不覆盖：extended thinking、citations、文档块、prompt caching —— 这些没有 OpenAI 对应物。
 
-import { jsonResponse, apiError, readJsonBody } from '../lib/http.js';
+import { jsonResponse, publicErrorResponse, readPublicJsonObject } from '../lib/http.js';
 import { verifyGatewayKey, checkKeyRate } from '../lib/auth.js';
 import { loadConfig, loadKeys } from '../lib/config.js';
 import { runChain, chainFailureResponse, gatewayHeaders, accountCall } from '../lib/proxy.js';
 import { randomToken } from '../lib/crypto.js';
 import { recordUsage, maybeFlushUsage, meterBody, estimateTokens, countCjk } from '../lib/usage.js';
-
-const ANTHROPIC_PATHS = new Set(['/v1/messages', '/v1/messages/count_tokens']);
-
-export function isAnthropicPath(pathname) {
-  return ANTHROPIC_PATHS.has(pathname);
-}
 
 // ---------- 入向：Anthropic -> OpenAI ----------
 
@@ -33,11 +27,12 @@ function flattenSystem(system) {
 
 function anthropicImagePart(block) {
   const src = block.source;
-  if (!src) return null;
-  const url = src.type === 'base64'
-    ? 'data:' + (src.media_type || 'image/png') + ';base64,' + src.data
-    : src.url || '';
-  return url ? { type: 'image_url', image_url: { url } } : null;
+  // Keep malformed/unsupported image blocks visible to the upstream adapter
+  // instead of silently reducing a mixed user message to text.
+  const url = src?.type === 'base64' && typeof src.media_type === 'string' && typeof src.data === 'string'
+    ? 'data:' + src.media_type + ';base64,' + src.data
+    : src?.type === 'url' && typeof src.url === 'string' ? src.url : '';
+  return { type: 'image_url', image_url: { url } };
 }
 
 function convertContent(content) {
@@ -50,9 +45,8 @@ function convertContent(content) {
     if (!block || typeof block !== 'object') continue;
     if (block.type === 'text') {
       parts.push({ type: 'text', text: block.text || '' });
-    } else if (block.type === 'image' && block.source) {
-      const image = anthropicImagePart(block);
-      if (image) parts.push(image);
+    } else if (block.type === 'image') {
+      parts.push(anthropicImagePart(block));
     } else if (block.type === 'tool_use') {
       toolCalls.push({
         id: block.id,
@@ -74,7 +68,7 @@ function convertContent(content) {
       }) : [];
       // 图片不能在工具结果规范化时消失；保留 tool_call_id，之后由视觉预处理替换。
       toolResults.push({ role: 'tool', tool_call_id: block.tool_use_id,
-        content: imageParts.some((p) => p.type === 'image_url') ? imageParts : text });
+        content: imageParts.some((p) => p.type === 'image_url') ? imageParts : block.is_error === true ? JSON.stringify({ error: text }) : text });
     }
   }
   return { parts, toolCalls, toolResults };
@@ -313,26 +307,21 @@ export function streamOpenAIToAnthropic(readable, modelName) {
 
 // ---------- 路由 ----------
 
-export async function handleAnthropic(request, env, ctx, url) {
-  if (request.method !== 'POST') return apiError(405, '该接口只接受 POST。');
-
+export async function handleAnthropic(request, env, ctx, endpoint, traffic) {
+  const protocol = endpoint.protocol;
   const keys = await loadKeys(env);
-  if (!keys.length) return apiError(403, '网关还没有创建任何 API 密钥。', 'no_api_keys', 'no_keys');
+  if (!keys.length) return publicErrorResponse(protocol, 403, '网关还没有创建任何 API 密钥。', 'permission_error', 'no_keys');
   const auth = await verifyGatewayKey(request, env);
-  if (!auth.ok) {
-    return jsonResponse(
-      { type: 'error', error: { type: 'authentication_error', message: 'API 密钥无效或缺失。' } },
-      { status: 401 }
-    );
-  }
+  if (!auth.ok) return publicErrorResponse(protocol, 401, 'API 密钥无效或缺失。', 'authentication_error', 'invalid_api_key');
 
-  let body;
-  try { body = await readJsonBody(request); }
-  catch (err) { return apiError(400, err.message || '请求体解析失败。'); }
+  const body = await readPublicJsonObject(request, endpoint);
+  if (body.messages != null && (!Array.isArray(body.messages) || body.messages.some((msg) => !msg || typeof msg !== 'object' || Array.isArray(msg)))) {
+    return publicErrorResponse(protocol, 400, 'messages 必须是消息对象数组。', 'invalid_request_error', 'invalid_request_parameter');
+  }
 
   // Claude Code 会先问 token 数。上游没有统一的计数接口，这里自己估。
   // 「用量」页在上游不返回 usage 时用的也是这个 estimateTokens，两处口径一致。
-  if (url.pathname === '/v1/messages/count_tokens') {
+  if (endpoint.id === 'count_tokens') {
     const text = JSON.stringify(body.messages || []) + flattenSystem(body.system);
     const inputTokens = estimateTokens(text);
     const cfgForCount = await loadConfig(env);
@@ -344,7 +333,7 @@ export async function handleAnthropic(request, env, ctx, url) {
         model: body.model,
         prompt: inputTokens,
         estimated: true,
-      });
+      }, env, ctx, cfgForCount.settings);
     }
     return jsonResponse({ input_tokens: inputTokens });
   }
@@ -353,22 +342,18 @@ export async function handleAnthropic(request, env, ctx, url) {
   maybeFlushUsage(env, ctx, config.settings);
   const rate = checkKeyRate(auth.key.id, config.settings.keyRpmLimit);
   if (!rate.ok) {
-    return jsonResponse(
-      { type: 'error', error: { type: 'rate_limit_error', message: '这把密钥触发了每分钟请求数上限，请稍后再试。' } },
-      { status: 429, headers: { 'Retry-After': String(rate.retryAfter) } }
-    );
+    return publicErrorResponse(protocol, 429, '这把密钥触发了每分钟请求数上限，请稍后再试。', 'rate_limit_error', 'rate_limited',
+      { headers: { 'Retry-After': String(rate.retryAfter) } });
   }
   const openaiBody = anthropicToOpenAI(body);
   const acct = { id: auth.key.id, name: auth.key.name };
-  const result = await runChain({ env, config, body: openaiBody, path: 'chat/completions', allowVisionDelegation: true, auth: acct });
+  const geminiToolUnsupported = body.tool_choice?.disable_parallel_tool_use === true ||
+    (Array.isArray(body.tools) && body.tools.some(tool => !tool?.name || (tool.type != null && tool.type !== 'custom') || tool.strict === true));
+  const result = await runChain({ env, ctx, config, body: openaiBody, path: endpoint.upstreamPath, traffic, allowVisionDelegation: true,
+    auth: acct, signal: request.signal, geminiToolUnsupported });
   if (!result.ok) {
-    accountCall({ config, auth: acct, endpoint: 'messages', body: openaiBody, ok: false });
-    const failure = chainFailureResponse(result);
-    const detail = await failure.json();
-    return jsonResponse(
-      { type: 'error', error: { type: 'api_error', message: detail.error.message, details: detail.error.details } },
-      { status: failure.status, headers: failure.headers }
-    );
+    accountCall({ env, ctx, config, auth: acct, endpoint: 'messages', body: openaiBody, ok: false });
+    return chainFailureResponse(result, protocol);
   }
 
   const headers = gatewayHeaders(result, 'gw_' + randomToken(16));
@@ -385,7 +370,7 @@ export async function handleAnthropic(request, env, ctx, url) {
           stream: true,
           onDone: ({ usage, outChars, outCjk }) =>
             accountCall({
-              config, auth: acct, model: result.model, endpoint: 'messages',
+              env, ctx, config, auth: acct, model: result.model, endpoint: 'messages',
               body: openaiBody, usage, outChars, outCjk,
             }),
         })
@@ -396,7 +381,7 @@ export async function handleAnthropic(request, env, ctx, url) {
   const text = await result.res.text();
   let payload;
   try { payload = JSON.parse(text); }
-  catch { return apiError(502, '上游返回的不是合法 JSON。', 'api_error'); }
+  catch { return publicErrorResponse(protocol, 502, '上游返回的不是合法 JSON。', 'api_error', 'invalid_upstream_json'); }
   if (track) {
     const u = payload && payload.usage;
     // 上游没给 usage 时，用回复正文的字数估算，口径和 count_tokens 一致
@@ -407,7 +392,7 @@ export async function handleAnthropic(request, env, ctx, url) {
       if (typeof msg.reasoning_content === 'string') out += msg.reasoning_content;
     }
     accountCall({
-      config, auth: acct, model: result.model, endpoint: 'messages', body: openaiBody,
+      env, ctx, config, auth: acct, model: result.model, endpoint: 'messages', body: openaiBody,
       usage: u ? { prompt: Number(u.prompt_tokens) || 0, completion: Number(u.completion_tokens) || 0 } : null,
       outChars: out.length, outCjk: countCjk(out),
     });

@@ -6,10 +6,14 @@
 // 整段拉取。流式增量用 textContent 追加而不是 innerHTML +=，避免长回答时反复解析。
 
 export function uiApp() {
+  // 独立部署 BASE=''；合并部署挂在网关的 /agent 下，所有接口调用都带前缀
+  var BASE = (document.body.dataset && document.body.dataset.base) || '';
+  var EMBEDDED = Boolean(document.body.dataset && document.body.dataset.embedded === '1');
   var S = {
     authed: false, hasPassword: true,
     settings: null, settingsLoading: true, settingsError: '', defaults: {},
     embedded: EMBEDDED, models: [], defaultModel: '',
+    sessionModels: new Map(), settingsSaving: false,
     sessions: [], sessionsLoading: false, sessionsError: '', tab: 'chat',
     sessCollapsed: false,
     cur: null, // 当前会话 { id, ws, wsOk, busy, streamEl, toolCard, history }
@@ -18,9 +22,6 @@ export function uiApp() {
 
   var $ = function (sel, root) { return (root || document).querySelector(sel); };
   var root = $('#root');
-  // 独立部署 BASE=''；合并部署挂在网关的 /agent 下，所有接口调用都带前缀
-  var BASE = (document.body.dataset && document.body.dataset.base) || '';
-  var EMBEDDED = Boolean(document.body.dataset && document.body.dataset.embedded === '1');
   // markdown 渲染器由 html.js 内联成全局 mdRender；桩环境/异常时退化为转义纯文本
   var md = typeof mdRender === 'function' ? mdRender : function (s) { return esc(s); };
 
@@ -35,6 +36,7 @@ export function uiApp() {
     moon: '<path d="M20 13.5A8.5 8.5 0 1 1 10.5 4a7 7 0 0 0 9.5 9.5Z"/>',
     sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4M2.5 12h2"/>',
     chat: '<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v10a1.5 1.5 0 0 1-1.5 1.5H9l-4.6 3.6c-.5.4-.9.2-.9-.4V5.5Z"/><path d="M8 9h8M8 12.5h5"/>',
+    image: '<rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="9" cy="9" r="1.2"/><path d="m4 17 4.5-4.5L12 16l3-3 5 5"/>',
     folder: '<path d="M4 7a2 2 0 0 1 2-2h3.2l2 2.4H18a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V7Z"/>',
     tune: '<path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/>',
     send: '<path d="M4.5 11.4 19 5.2c.6-.3 1.2.3 1 .9l-5 13.6c-.2.6-1.1.6-1.3-.1l-1.6-5.1a1 1 0 0 0-.7-.7l-6.8-1.2c-.7-.1-.7-1 -.1-1.2Z"/><path d="M11.5 13.5 19 5.5"/>',
@@ -127,7 +129,10 @@ export function uiApp() {
   function focusBack(el) {
     if (el && el.isConnected && !el.disabled && !el.closest('[inert],[hidden]')) el.focus();
     else {
-      var fallback = S.tab === 'chat' ? $('#sessBtn') : $('.navitem[aria-selected="true"]');
+      // 桌面顶栏会话按钮已隐藏，焦点回退走左下角 railfoot；移动端回菜单入口
+      var fallback = S.tab === 'chat'
+        ? ($(mobileDrawers && mobileDrawers.matches ? '#menuBtn' : '#sessRail') || $('#sessBtn'))
+        : $('.navitem[aria-current="page"]');
       if (fallback) fallback.focus();
     }
   }
@@ -249,16 +254,17 @@ export function uiApp() {
   }
 
   async function api(path, body, method) {
+    var multipart = body instanceof FormData;
     var res = await fetch(BASE + '/api/' + path, {
       method: method || (body === undefined ? 'GET' : 'POST'),
-      headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      headers: body === undefined || multipart ? {} : { 'Content-Type': 'application/json' },
+      body: body === undefined || multipart ? body : JSON.stringify(body),
       credentials: 'same-origin',
     });
     var data = null;
     try { data = await res.json(); } catch (e) { data = null; }
     if (res.status === 401 && path !== 'login') { S.authed = false; render(); throw new Error('会话已过期，请重新登录。'); }
-    if (!res.ok) throw new Error((data && data.error && data.error.message) || ('请求失败 ' + res.status));
+    if (!res.ok) throw Object.assign(new Error((data && data.error && (data.error.message || (typeof data.error === 'string' && data.error))) || ('请求失败 ' + res.status)), { status: res.status });
     return data;
   }
 
@@ -280,46 +286,72 @@ export function uiApp() {
   // ---------- 抽屉 / 桌面会话列 ----------
 
   var mobileDrawers = window.matchMedia && window.matchMedia('(max-width: 840px)');
-  try { S.sessCollapsed = localStorage.getItem('agent-sessions-collapsed') === '1'; } catch (e) { /* 隐身模式 */ }
+  // 会话列默认折叠；只有用户明确存过 '0'（手动展开过）才尊重旧选择
+  try { S.sessCollapsed = localStorage.getItem('agent-sessions-collapsed') !== '0'; } catch (e) { /* 隐身模式 */ }
 
   function setDrawer(name) {
-    document.body.classList.toggle('nav-open', name === 'nav');
-    document.body.classList.toggle('sess-open', name === 'sessions' && S.tab === 'chat');
+    if (name === 'nav' && activeDialog) return;
+    var mobile = mobileDrawers && mobileDrawers.matches;
+    var wasOpen = document.body.classList.contains('nav-open');
+    var open = Boolean(name === 'nav' && mobile);
+    document.body.classList.toggle('nav-open', open);
     syncDrawers();
+    if (open && !wasOpen) $('#navClose').focus();
+    else if (!open && wasOpen) focusBack(mobile ? $('#menuBtn') : $('.navitem[aria-current="page"]'));
+  }
+
+  // DOM 桩（test/ui.mjs）没有 insertBefore，走 appendChild 兜底；两边都会自动从原父迁移。
+  function reparent(el, parent, before) {
+    if (!el || !parent || el.parentNode === parent) return;
+    if (parent.insertBefore) parent.insertBefore(el, before); else parent.appendChild(el);
   }
 
   function syncDrawers() {
     var mobile = mobileDrawers && mobileDrawers.matches;
     var navOpen = document.body.classList.contains('nav-open');
-    var sessOpen = document.body.classList.contains('sess-open');
     document.body.classList.toggle('sess-collapsed', S.sessCollapsed);
     var rail = $('.rail');
     var col = $('#sesscol');
+    // 移动端会话列并入导航抽屉（drawerhead 与导航项之间），随汉堡统一开关；桌面移回 shell 原位。
+    if (mobile) {
+      var head = rail && rail.querySelector('.drawerhead');
+      reparent(col, rail, head && head.nextSibling);
+    } else {
+      reparent(col, $('.shell'), $('main'));
+    }
     if (rail) rail.inert = Boolean(mobile && !navOpen);
+    var main = $('main'), topbar = $('.topbar');
+    if (main) main.inert = Boolean(mobile && navOpen);
+    if (topbar) topbar.inert = Boolean(mobile && navOpen);
     if (col) {
       col.hidden = S.tab !== 'chat';
-      col.inert = S.tab !== 'chat' || (mobile ? !sessOpen : S.sessCollapsed);
+      // 移动端 rail 关闭时 rail.inert 已罩住整个子树（含会话列），无需单独置 inert。
+      col.inert = S.tab !== 'chat' || (!mobile && S.sessCollapsed);
     }
     var menu = $('#menuBtn');
-    if (menu) menu.setAttribute('aria-expanded', String(Boolean(mobile && navOpen)));
-    var btn = $('#sessBtn');
-    var expanded = mobile ? sessOpen : !S.sessCollapsed;
-    if (btn) {
-      btn.setAttribute('aria-expanded', String(S.tab === 'chat' && expanded));
-      btn.setAttribute('aria-label', expanded ? '收起会话列表' : '展开会话列表');
-      btn.title = expanded ? '收起会话列表' : '展开会话列表';
+    if (menu) {
+      menu.setAttribute('aria-expanded', String(Boolean(mobile && navOpen)));
+      menu.setAttribute('aria-controls', 'agentNav');
+    }
+    var foot = $('#sessRail');
+    if (foot) {
+      var expanded = !S.sessCollapsed;
+      var label = expanded ? '收起会话列表' : '展开会话列表';
+      foot.setAttribute('aria-expanded', String(S.tab === 'chat' && expanded));
+      foot.setAttribute('aria-label', label);
+      foot.title = label;
     }
     var collapse = $('#collapseSess');
     if (collapse) {
-      collapse.setAttribute('aria-label', mobile ? '关闭会话列表' : '收起会话列表');
-      collapse.title = mobile ? '关闭会话列表' : '收起会话列表';
+      collapse.setAttribute('aria-label', mobile ? '关闭菜单' : '收起会话列表');
+      collapse.title = mobile ? '关闭菜单' : '收起会话列表';
     }
   }
 
   function toggleSessions() {
     if (S.tab !== 'chat') return;
     if (mobileDrawers && mobileDrawers.matches) {
-      setDrawer(document.body.classList.contains('sess-open') ? '' : 'sessions');
+      setDrawer(''); // 移动端会话列随导航抽屉开关，这里只剩收起动作（顶栏 sessBtn 已退役）
     } else {
       S.sessCollapsed = !S.sessCollapsed;
       try { localStorage.setItem('agent-sessions-collapsed', S.sessCollapsed ? '1' : '0'); } catch (e) { /* 隐身模式 */ }
@@ -327,8 +359,36 @@ export function uiApp() {
     }
   }
   if (mobileDrawers && mobileDrawers.addEventListener) mobileDrawers.addEventListener('change', function () { setDrawer(''); });
+  // 兜底：部分环境（内嵌视口模拟等）不派发 matchMedia change，resize 时重跑同步；
+  // reparent 幂等，重复调用无害。跨断点时顺带关掉抽屉。
+  var lastMobile = Boolean(mobileDrawers && mobileDrawers.matches);
+  if (window.addEventListener) window.addEventListener('resize', function () {
+    var mobile = Boolean(mobileDrawers && mobileDrawers.matches);
+    if (mobile !== lastMobile) { lastMobile = mobile; setDrawer(''); }
+    else syncDrawers();
+  });
+  // 软键盘改变的是 visual viewport；缩放时保留浏览器自己的放大行为。
+  var viewport = window.visualViewport;
+  function syncViewport() {
+    if (!viewport || (viewport.scale && Math.abs(viewport.scale - 1) > 0.01)) return;
+    document.body.style.setProperty('--chat-viewport', viewport.height + 'px');
+    if (isCurrent(S.cur)) scrollBottom();
+  }
+  if (viewport && viewport.addEventListener) {
+    viewport.addEventListener('resize', syncViewport);
+    syncViewport();
+  }
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape' && !activeDialog) setDrawer('');
+    if (activeDialog || !document.body.classList.contains('nav-open')) return;
+    if (e.key === 'Escape') { e.preventDefault(); setDrawer(''); }
+    if (e.key === 'Tab') {
+      var list = Array.from($('.rail').querySelectorAll('button,input,select,textarea,a[href],[tabindex]')).filter(function (el) {
+        return !el.disabled && el.tabIndex >= 0 && !el.hidden && el.getClientRects().length && !el.closest('[hidden],[inert]');
+      });
+      var first = list[0], last = list[list.length - 1];
+      if (first && e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (last && !e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
   });
 
   // ---------- 登录 ----------
@@ -339,6 +399,7 @@ export function uiApp() {
     if (activeDialog) activeDialog.dismiss(null, true, false);
     closeWs();
     S.cur = null;
+    S.sessionModels.clear();
     setDrawer('');
     document.body.classList.remove('view-chat');
     root.innerHTML =
@@ -390,11 +451,14 @@ export function uiApp() {
       '<button class="icon" id="logoutBtn" aria-label="退出登录">' + svg('logout') + '</button>' +
       '</header>' +
       '<div class="shell">' +
-      '<nav class="rail">' +
-      '<div class="drawerhead"><span class="t">导航</span></div>' +
+      '<nav class="rail" id="agentNav" aria-label="功能导航">' +
+      '<div class="drawerhead"><span class="t">导航</span><button class="icon" id="navClose" type="button" aria-label="关闭菜单">' + svg('close') + '</button></div>' +
       TABS.map(function (t) {
         return '<button class="navitem" data-tab="' + t.id + '"><span class="pill">' + svg(t.icon) + '</span><span class="rl">' + t.label + '</span></button>';
       }).join('') +
+      // 桌面端会话列表的展开/收起入口：rail 底部（页面左下角），顶栏 sessBtn 只留给移动端
+      '<div class="railfoot"><button class="navitem" id="sessRail" aria-controls="sesscol" aria-expanded="false">' +
+      '<span class="pill">' + svg('list') + '</span><span class="rl">会话列表</span></button></div>' +
       '</nav>' +
       '<aside class="sesscol" id="sesscol" hidden>' +
       '<div class="sesshead"><span class="t">会话</span>' +
@@ -418,9 +482,12 @@ export function uiApp() {
       S.authed = false;
       renderLogin();
     };
+    $('#navClose').onclick = function () { setDrawer(''); };
     $('#menuBtn').onclick = function () { setDrawer(document.body.classList.contains('nav-open') ? '' : 'nav'); };
     $('#sessBtn').onclick = toggleSessions;
+    $('#sessRail').onclick = toggleSessions;
     $('#collapseSess').onclick = toggleSessions;
+    syncDrawers();
     $('#scrim').onclick = function () { setDrawer(''); };
     $('#newSess').onclick = async function () {
       var btn = this, epoch = viewSeq;
@@ -458,7 +525,8 @@ export function uiApp() {
   function markSelected(tab) {
     var btns = root.querySelectorAll('.navitem[data-tab]');
     for (var i = 0; i < btns.length; i++) {
-      btns[i].setAttribute('aria-selected', btns[i].dataset.tab === tab ? 'true' : 'false');
+      if (btns[i].dataset.tab === tab) btns[i].setAttribute('aria-current', 'page');
+      else btns[i].removeAttribute('aria-current');
     }
   }
 
@@ -490,23 +558,49 @@ export function uiApp() {
     pane.innerHTML =
       '<div class="chatwrap">' +
       '<section class="chatcol">' +
-      '<div class="msgs" id="msgs"><div class="inner" id="msglist"></div></div>' +
-      '<div class="composer"><div class="taskchips" id="sessUsage"></div><div class="taskchips" id="taskchips"></div>' +
+      '<div class="msgs" id="msgs" role="region" aria-label="会话消息" tabindex="0"><div class="inner" id="msglist"></div></div>' +
+      '<button class="btn tonal chat-latest" id="latestMessages" type="button" hidden>回到最新消息</button>' +
+      '<div class="composer"><div class="taskchips" id="sessUsage"></div><div class="taskchips" id="taskchips"></div><div class="taskchips" id="approvalchips"></div>' +
       '<div class="inner">' +
-      '<textarea id="input" rows="1" placeholder="给 agent 派活…（Enter 发送，Shift+Enter 换行）"></textarea>' +
+      '<textarea id="input" rows="1" aria-label="消息" aria-describedby="inputHelp" placeholder="给 agent 派活…（Enter 发送，Shift+Enter 换行）"></textarea>' +
+      '<button class="btn tonal image-start" id="startImage" type="button" disabled>' + svg('image') + '生图</button>' +
       '<button class="btn send" id="sendBtn" aria-label="发送">' + svg('send') + '</button>' +
       '</div>' +
-      '<div class="hintbar"><span>' + esc('工具：读写/编辑/删除/检索工作区文件、定时任务') + '</span></div>' +
+      '<div class="modelbar" id="chatModelBar" hidden>' +
+      '<div class="model-control"><label for="chatModel">模型</label><select id="chatModel" aria-describedby="chatModelStatus" disabled></select></div>' +
+      '<span class="model-status" id="chatModelStatus" role="status" aria-live="polite"></span>' +
+      '<button class="btn text" id="retryChatModels" type="button" hidden>重试加载</button></div>' +
+      '<div class="hintbar"><span id="inputHelp">Enter 发送 · Shift+Enter 换行</span><span>' + esc('工具：读写/编辑/删除/检索工作区文件、定时任务') + '</span></div>' +
       '</div>' +
       '</section>' +
       '</div>';
 
-    $('#sendBtn').onclick = sendCurrent;
+    $('#startImage').onclick = showImageDialog;
+    $('#chatModel').onchange = saveChatModel;
+    $('#retryChatModels').onclick = function () {
+      if (S.settingsError) return loadState();
+      if (S.cur) return loadSessionModel(S.cur.id);
+    };
+    paintChatModel();
+    $('#latestMessages').hidden = true;
+    $('#latestMessages').onclick = function () {
+      scrollBottom(true);
+      $('#msgs').focus(); // 隐藏已点击入口前，把焦点留在可滚动消息区域。
+    };
+    $('#msgs').onscroll = function () {
+      if (!isCurrent(S.cur)) return;
+      S.cur.followLatest = this.scrollHeight - this.clientHeight - this.scrollTop <= 80;
+      syncLatestButton();
+    };
+    $('#sendBtn').onclick = function () {
+      return S.cur && S.cur.busy ? stopCurrent() : sendCurrent();
+    };
     var ta = $('#input');
     ta.onkeydown = function (e) {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
-        sendCurrent();
+        if (!S.cur || (!S.cur.busy && !S.cur.sending)) sendCurrent();
       }
     };
     ta.oninput = function () {
@@ -533,6 +627,107 @@ export function uiApp() {
     });
   }
 
+  function sessionModelState(id) {
+    var entry = S.sessionModels.get(id);
+    if (!entry) {
+      entry = { config: null, loading: false, loadError: '', pending: '', saveError: '' };
+      S.sessionModels.set(id, entry);
+    }
+    return entry;
+  }
+
+  function applySessionConfig(entry, config) {
+    if (!config || typeof config.model !== 'string' || !config.model || !Number.isSafeInteger(config.revision) || config.revision < 1) return false;
+    // HTTP 响应和 WS 广播可能交错，旧版本不能盖掉已显示的新选择。
+    if (!entry.config || config.revision >= entry.config.revision) entry.config = config;
+    entry.loadError = '';
+    return true;
+  }
+
+  function refreshSessionModel(id, entry) {
+    if (S.sessionModels.get(id) === entry && isCurrent(S.cur) && S.cur.id === id) setBusy(S.cur.busy);
+  }
+
+  async function loadSessionModel(id) {
+    var entry = sessionModelState(id);
+    if (entry.loading) return;
+    entry.loading = true;
+    entry.loadError = '';
+    refreshSessionModel(id, entry);
+    var previous = entry.config;
+    try {
+      var result = await api('sessions/' + id + '/config');
+      if (!applySessionConfig(entry, result && result.config)) throw new Error('会话模型响应无效');
+    } catch (e) {
+      // 已由 WS 收到更新时，不显示过时的 HTTP 加载错误。
+      if (entry.config === previous) entry.loadError = e.message;
+    } finally {
+      entry.loading = false;
+      refreshSessionModel(id, entry);
+    }
+  }
+
+  function modelBlocksSend(cur) {
+    if (!S.embedded || !cur) return false;
+    var entry = S.sessionModels.get(cur.id);
+    return !entry || !entry.config || entry.loading || Boolean(entry.loadError || entry.pending);
+  }
+
+  // 只更新模型工具栏，不重绘聊天视图，以免丢草稿、滚动位置或流式消息。
+  function paintChatModel() {
+    if (S.tab !== 'chat' || !S.authed) return;
+    var bar = $('#chatModelBar'), select = $('#chatModel'), status = $('#chatModelStatus');
+    if (!bar || !select || !status) return;
+    bar.hidden = !S.embedded;
+    if (!S.embedded) return;
+    var session = S.cur;
+    var entry = session && S.sessionModels.get(session.id);
+    var cur = entry && (entry.pending || (entry.config && entry.config.model)) || '';
+    var reserved = ['auto', 'default', 'gateway', 'gw', 'any'];
+    var ids = new Set(['auto']);
+    var opts = ['<option value="" disabled>请选择会话</option>', '<option value="auto">auto（跟随网关默认链）</option>'];
+    for (var i = 0; i < S.models.length; i++) {
+      var m = S.models[i];
+      if (!m.id || (m.kind && m.kind !== 'chat') || (ids.has(m.id) || reserved.indexOf(m.id.toLowerCase()) !== -1)) continue;
+      ids.add(m.id);
+      opts.push('<option value="' + esc(m.id) + '">' + esc(m.id) + '</option>');
+    }
+    if (cur && !ids.has(cur)) {
+      opts.push('<option value="' + esc(cur) + '" disabled>' + esc(cur) + '（已停用或不适用于对话）</option>');
+    }
+    var options = opts.join('');
+    if (select.modelOptions !== options) { select.innerHTML = options; select.modelOptions = options; }
+    select.value = cur;
+    var loadError = S.settingsError ? '网关模型加载失败：' + S.settingsError : entry && entry.loadError ? '会话模型加载失败：' + entry.loadError : '';
+    var saveError = entry && entry.saveError;
+    var loading = S.settingsLoading || (session && (!entry || entry.loading));
+    select.disabled = Boolean(!session || loading || loadError || !entry.config || entry.pending || session.loading || session.busy || session.sending);
+    var label = !session ? '请先新建或选择会话' : loadError || (loading ? '正在加载模型…' :
+      entry.pending ? '正在保存模型…' : saveError ? '切换失败：' + saveError : '当前会话 · 下一轮生效');
+    if (status.textContent !== label) status.textContent = label;
+    status.classList.toggle('error', Boolean(session && (loadError || saveError)));
+    $('#retryChatModels').hidden = !session || !loadError || loading;
+  }
+
+  async function saveChatModel() {
+    var select = $('#chatModel'), session = S.cur;
+    if (!select || select.disabled || !S.embedded || !isCurrent(session)) return;
+    var id = session.id, entry = S.sessionModels.get(id), model = select.value;
+    if (!entry || !entry.config || entry.pending || model === entry.config.model) return;
+    entry.pending = model;
+    entry.saveError = '';
+    refreshSessionModel(id, entry);
+    try {
+      var r = await api('sessions/' + id + '/config', { model: model }, 'PATCH');
+      if (!r || !r.config || r.config.model !== model || !applySessionConfig(entry, r.config)) throw new Error('模型保存响应无效');
+    } catch (e) {
+      entry.saveError = e.message;
+    } finally {
+      entry.pending = '';
+      refreshSessionModel(id, entry);
+    }
+  }
+
   var sessionsRequest = 0;
   async function loadSessions() {
     var request = ++sessionsRequest;
@@ -551,6 +746,53 @@ export function uiApp() {
     } finally {
       if (request === sessionsRequest) { S.sessionsLoading = false; paintSessions(); }
     }
+  }
+
+  // 行内重命名：条目切入 editing 态（标题行变输入框），Enter/失焦提交、Escape 取消。
+  // input 挂在 sessitem 上而不是替换 .t，编辑态靠 class 切换显示——测试 DOM 桩没有 replaceWith。
+  function startRename(el, s) {
+    if (el._renaming) return;
+    el._renaming = true;
+    var input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'ren-input';
+    input.value = s.title || '新会话';
+    input.maxLength = 60;
+    input.setAttribute('aria-label', '会话名称');
+    el.appendChild(input);
+    el.classList.add('renaming');
+    input.focus();
+    var committed = false;
+    var finish = function () {
+      el._renaming = false;
+      el.classList.remove('renaming');
+      if (input.remove) input.remove();
+    };
+    var commit = function () {
+      if (committed) return; // Enter 提交后随之而来的 blur 不再走第二遍
+      committed = true;
+      var val = input.value.trim().slice(0, 60);
+      if (!val || val === (s.title || '')) { finish(); return; }
+      var epoch = viewSeq;
+      input.disabled = true;
+      api('sessions/' + s.id, { title: val }, 'PATCH').then(function () {
+        if (epoch !== viewSeq) return;
+        var item = null;
+        for (var i = 0; i < S.sessions.length; i++) if (S.sessions[i].id === s.id) item = S.sessions[i];
+        if (item) { item.title = val; item.updated_at = Date.now(); }
+        paintSessions(); // 按 id 复用节点，只刷标题文本，不动其他条目的焦点
+        finish();
+        toast('已重命名');
+      }).catch(function (err) {
+        finish();
+        if (epoch === viewSeq) toast(err.message);
+      });
+    };
+    input.onkeydown = function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); }
+      else if (e.key === 'Escape') finish();
+    };
+    input.onblur = commit;
   }
 
   function paintSessions() {
@@ -586,6 +828,7 @@ export function uiApp() {
         el.className = 'sessitem';
         el.dataset.id = s.id;
         el.innerHTML = '<button class="sess-select"><span class="t"></span><span class="body-s muted sess-time"></span></button>' +
+          '<button class="icon ren" data-ren="' + esc(s.id) + '" aria-label="重命名会话">' + svg('edit') + '</button>' +
           '<button class="icon del" data-del="' + esc(s.id) + '" aria-label="删除会话">' + svg('trash') + '</button>';
         var select = $('.sess-select', el);
         select.onclick = function () { setDrawer(''); openSession(s.id); };
@@ -594,19 +837,25 @@ export function uiApp() {
           if (e.target && e.target.closest && e.target.closest('button')) return;
           select.onclick();
         };
+        var ren = $('[data-ren]', el);
+        ren.onclick = function (e) {
+          if (e && e.stopPropagation) e.stopPropagation(); // DOM 桩的 click() 不带事件对象
+          startRename(el, s);
+        };
         var del = $('[data-del]', el);
         del.onclick = async function (e) {
           e.stopPropagation();
           var epoch = viewSeq;
-          if (!await ask('删除会话？', $('.t', el).textContent + ' · 聊天记录不可恢复。', del) || epoch !== viewSeq) return;
+          if (!await ask('删除会话？', $('.t', el).textContent + ' · 聊天记录和本会话生成的图片都会删除，无法恢复。', del) || epoch !== viewSeq) return;
           del.disabled = true;
           try {
             await api('sessions/' + s.id, undefined, 'DELETE');
+            S.sessionModels.delete(s.id);
             if (S.cur && S.cur.id === s.id) { closeWs(); S.cur = null; }
             await loadSessions();
             if (S.tab === 'chat' && !S.cur) {
               if (S.sessions.length) openSession(S.sessions[0].id);
-              else { $('#msglist').innerHTML = ''; }
+              else { $('#msglist').innerHTML = ''; $('#sendBtn').disabled = true; paintChatModel(); }
             }
             toast('会话已删除');
           } catch (err) { toast(err.message); }
@@ -641,24 +890,53 @@ export function uiApp() {
   async function openSession(id) {
     if (!S.authed || S.tab !== 'chat') return;
     closeWs();
-    var cur = S.cur = { id: id, ws: null, wsOk: false, busy: false, loading: true, streamEl: null, toolCard: null, toolStartedAt: 0, thinkEl: null, thinkStart: 0, thinkOpen: true, statusEl: null };
+    var cur = S.cur = { id: id, ws: null, wsOk: false, busy: false, loading: true, followLatest: true, imageCards: new Map(), streamEl: null, toolCard: null, toolStartedAt: 0, thinkEl: null, thinkStart: 0, thinkOpen: true, statusEl: null };
     paintSessions();
     var list = $('#msglist');
     if (list) list.innerHTML = '';
     $('#sendBtn').disabled = true;
+    $('#startImage').disabled = true;
+    if (S.embedded) loadSessionModel(id);
+    paintChatModel();
     try {
       var r = await api('sessions/' + id + '/messages');
       if (!isCurrent(cur)) return;
       var msgs = (r && r.messages) || [];
+      if (r && r.has_more) setupHistoryPages(cur, r.next_before, list);
       for (var i = 0; i < msgs.length; i++) paintStored(msgs[i]);
-      scrollBottom();
+      scrollBottom(true);
     } catch (e) { if (isCurrent(cur)) toast(e.message); }
     if (!isCurrent(cur)) return;
     cur.loading = false;
-    $('#sendBtn').disabled = false;
+    setBusy(false);
     refreshTasks();
     refreshUsage();
     connectWs(id);
+  }
+
+  function setupHistoryPages(cur, before, list) {
+    var button = document.createElement('button');
+    button.id = 'olderMessages'; button.className = 'btn tonal'; button.textContent = '加载更早消息';
+    list.appendChild(button);
+    var pages = document.createElement('div'); list.appendChild(pages);
+    button.onclick = async function () {
+      if (!isCurrent(cur) || button.disabled) return;
+      button.disabled = true;
+      var box = $('#msgs');
+      cur.followLatest = false;
+      syncLatestButton();
+      try {
+        var r = await api('sessions/' + cur.id + '/messages?before=' + encodeURIComponent(before));
+        if (!isCurrent(cur)) return;
+        var height = box && box.scrollHeight, top = box && box.scrollTop;
+        var block = document.createElement('div');
+        (r.messages || []).forEach(function (m) { paintStored(m, block); });
+        if (pages.insertBefore) pages.insertBefore(block, pages.firstChild); else pages.appendChild(block);
+        before = r.next_before; button.hidden = !r.has_more;
+        if (box) box.scrollTop = top + (box.scrollHeight - height);
+      } catch (e) { if (isCurrent(cur)) toast(e.message); }
+      finally { button.disabled = false; }
+    };
   }
 
   function refreshUsage() {
@@ -685,10 +963,11 @@ export function uiApp() {
     return String(n);
   }
 
-  function paintStored(m) {
-    var list = $('#msglist');
+  function paintStored(m, target) {
+    var list = target || $('#msglist');
     if (!list) return;
-    if (m.role === 'user') addBubble('user', m.content, true);
+    if (m.role === 'user') addBubble('user', m.content, true, target);
+    else if (m.role === 'image') paintImage(m.image, S.cur, target);
     else if (m.role === 'assistant') {
       // 历史思考过程：折叠块可展开回看（持久化在 DO 的消息行里）
       if (m.reasoning) {
@@ -706,11 +985,180 @@ export function uiApp() {
         var calls = m.tool_calls;
         if (typeof calls === 'string') { try { calls = JSON.parse(calls); } catch (e) { calls = []; } }
         for (var i = 0; i < calls.length; i++) {
-          addToolCard(calls[i] && calls[i].function && calls[i].function.name || '?', '', true, '历史调用');
+          addToolCard(calls[i] && calls[i].function && calls[i].function.name || '?', '', true, '历史调用', false, target);
         }
       }
     }
     // tool 消息的结果太长，历史里不重复渲染 —— 前面的工具卡片已示意
+  }
+
+  // Generation and editing are explicit and do not change the chat draft or chat model.
+  function showImageDialog() {
+    var cur = S.cur;
+    if (!isCurrent(cur) || cur.loading) return;
+    var known = (S.models || []).filter(function (m) { return m.kind === 'image'; });
+    var previewUrl = '';
+    var opened = dialog({ title: '生成图片', opener: $('#startImage'), initial: '#picturePrompt',
+      body: '<p>默认跟随网关的生图模型，不更换聊天模型。结果以 PNG 保存到当前会话。提交会将提示词和原图（如有）发给所选提供商，可能产生费用。</p>' +
+        '<div class="picture-drop" id="pictureDrop">' +
+          '<img id="pictureSourcePreview" class="picture-source-preview" alt="原图预览" hidden>' +
+          '<div class="picture-source-content"><div class="label-m">原图 <span class="muted">（可选）</span></div>' +
+          '<div id="pictureSourceHint" class="body-s muted">拖一张图到这里，或选择文件。支持 PNG、JPEG、WebP，最多 4 MB。</div>' +
+          '<div id="pictureSourceStatus" class="body-s picture-source-status" role="status" hidden></div>' +
+          '<input type="file" id="pictureFile" accept="image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp" hidden>' +
+          '<div class="picture-source-actions"><button type="button" id="pictureChoose" class="btn tonal small" aria-describedby="pictureSourceHint">选择图片</button>' +
+          '<button type="button" id="pictureRemove" class="btn text small" hidden>清除原图</button></div></div></div>' +
+        '<div class="field"><label for="picturePrompt">图片提示词</label><textarea id="picturePrompt" rows="4" maxlength="16000" required placeholder="例如：雨后的上海弄堂，横版封面，不要文字"></textarea></div>' +
+        '<details class="image-options"><summary>为本次请求换一个模型</summary>' +
+        '<div class="field"><label for="pictureModel">网关生图模型别名</label><input id="pictureModel" maxlength="256" placeholder="留空：跟随网关设置" aria-describedby="pictureModelHint"' + (known.length ? ' list="pictureModelList"' : '') + '>' +
+        (known.length ? '<datalist id="pictureModelList">' + known.map(function (m) { return '<option value="' + esc(m.id) + '"></option>'; }).join('') + '</datalist>' : '') +
+        '<div id="pictureModelHint" class="body-s muted">修图需要模型支持图片编辑。网关没选全局生图模型时，请在这里填别名。</div></div></details>',
+      actions: '<button class="btn text" type="button" id="pictureCancel">取消</button><button class="btn" type="button" id="pictureSubmit">生成图片</button>',
+      bind: function (dlg) {
+        var body, source, uploadIssue = '', pending = false, dragDepth = 0;
+        var prompt = $('#picturePrompt', dlg), model = $('#pictureModel', dlg), submit = $('#pictureSubmit', dlg);
+        var drop = $('#pictureDrop', dlg), file = $('#pictureFile', dlg), choose = $('#pictureChoose', dlg), remove = $('#pictureRemove', dlg);
+        var preview = $('#pictureSourcePreview', dlg), sourceStatus = $('#pictureSourceStatus', dlg);
+        var draftPlaceholder = prompt.placeholder;
+        function updateSource(files) {
+          if (body || pending) return;
+          var next = files && files[0];
+          uploadIssue = files && files.length > 1 ? '一次只能上传一张原图。'
+            : next && (!next.size || next.size > 4000000) ? '原图不能为空，且最多 4 MB。'
+            : next && !(/^(image\/(png|jpeg|webp))$/i.test(next.type) || (!next.type && /\.(png|jpe?g|webp)$/i.test(next.name))) ? '请选择 PNG、JPEG 或 WebP 图片。' : '';
+          source = uploadIssue ? null : next;
+          if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = ''; }
+          if (source) preview.src = previewUrl = URL.createObjectURL(source);
+          else preview.removeAttribute('src');
+          preview.hidden = !source;
+          remove.hidden = !source && !uploadIssue;
+          sourceStatus.hidden = remove.hidden;
+          sourceStatus.textContent = uploadIssue || (source ? source.name : '');
+          sourceStatus.classList.toggle('picture-source-error', !!uploadIssue);
+          prompt.placeholder = source ? '例如：保留构图，把背景改成雪夜' : draftPlaceholder;
+          submit.textContent = source ? '修改图片' : '生成图片';
+        }
+        choose.onclick = function () { file.click(); };
+        file.onchange = function () { updateSource(file.files); file.value = ''; };
+        remove.onclick = function () { updateSource([]); choose.focus(); };
+        // The modal absorbs file drops so an accidental drop can't navigate to a local file.
+        dlg.addEventListener('dragover', function (event) { event.preventDefault(); });
+        dlg.addEventListener('drop', function (event) { event.preventDefault(); });
+        drop.addEventListener('dragenter', function (event) {
+          if (body || !event.dataTransfer || !Array.from(event.dataTransfer.types).includes('Files')) return;
+          dragDepth++; drop.classList.add('drag-over');
+        });
+        drop.addEventListener('dragleave', function () {
+          dragDepth = Math.max(0, dragDepth - 1);
+          if (!dragDepth) drop.classList.remove('drag-over');
+        });
+        drop.addEventListener('drop', function (event) {
+          event.preventDefault(); dragDepth = 0; drop.classList.remove('drag-over');
+          if (event.dataTransfer && event.dataTransfer.files.length) updateSource(event.dataTransfer.files);
+        });
+        $('#pictureCancel', dlg).onclick = function () { dlg.dismiss(null); };
+        submit.onclick = async function () {
+          if (!isCurrent(cur) || pending) return;
+          if (uploadIssue) { choose.focus(); return; }
+          if (!body) {
+            if (!prompt.value.trim()) { prompt.value = ''; prompt.reportValidity(); prompt.focus(); return; }
+            body = { id: crypto.randomUUID(), prompt: prompt.value.trim() };
+            if (model.value.trim()) body.model = model.value.trim();
+            if (source) {
+              var fields = body;
+              body = new FormData();
+              Object.keys(fields).forEach(function (key) { body.set(key, fields[key]); });
+              body.set('image', source, 'source');
+            }
+          }
+          pending = true; submit.disabled = true; prompt.readOnly = true; model.readOnly = true;
+          choose.disabled = true; remove.disabled = true;
+          var status = $('.dialog-status', dlg);
+          status.hidden = false; status.textContent = source ? '正在上传原图…' : '正在提交…';
+          try {
+            var r = await api('sessions/' + cur.id + '/image', body);
+            dlg.dismiss(true);
+            if (isCurrent(cur)) { paintImage(r.image, cur); scrollBottom(true); loadSessions(); }
+          } catch (error) {
+            if (!isCurrent(cur)) return;
+            if ([400, 413, 415].includes(error.status)) {
+              body = null; prompt.readOnly = false; model.readOnly = false; choose.disabled = false; remove.disabled = false;
+              status.textContent = error.message; submit.textContent = source ? '修改图片' : '生成图片';
+            } else {
+              status.textContent = error.message + '。再次提交会沿用同一请求编号。';
+              submit.textContent = '重试同一次提交';
+            }
+          } finally { pending = false; submit.disabled = false; }
+        };
+      } });
+    opened.result.then(function () { if (previewUrl) URL.revokeObjectURL(previewUrl); });
+  }
+
+  function paintImage(image, cur, target) {
+    if (!image || !isCurrent(cur) || !/^[a-f0-9-]{36}$/.test(image.id)) return;
+    var list = target || $('#msglist');
+    if (!list) return;
+    var card = cur.imageCards.get(image.id);
+    if (!card) {
+      card = document.createElement('div'); card.className = 'msg image-message';
+      cur.imageCards.set(image.id, card); list.appendChild(card);
+    }
+    renderImageCard(card, image, cur);
+  }
+
+  function renderImageCard(card, image, cur) {
+    clearTimeout(card._imagePoll);
+    var path = 'sessions/' + encodeURIComponent(cur.id) + '/image';
+    var imageQuery = '?id=' + encodeURIComponent(image.id);
+    var url = BASE + '/api/' + path + 'file' + imageQuery;
+    var working = image.status === 'generating' || image.status === 'saving';
+    var editing = image.action === 'edit';
+    var status = image.status === 'ready' ? '已保存到私有 R2' : image.status === 'generating' ? (editing ? '正在修图…' : '正在生成…')
+      : image.status === 'saving' ? '正在保存到 R2…' : image.error || '生成未完成。';
+    var size = Number(image.width) > 0 && Number(image.height) > 0 ? ' width="' + Number(image.width) + '" height="' + Number(image.height) + '"' : '';
+    card.innerHTML = '<div class="image-message-body"><div class="label-m">' + svg('image') + (editing ? '修图' : '生图') + '</div>' +
+      '<div class="image-message-prompt">' + esc(image.prompt) + '</div>' +
+      '<div class="image-message-status" role="status">' + esc((image.model ? image.model + ' · ' : '') + status) + '</div></div>' +
+      (image.status === 'ready' ? '<button type="button" class="image-preview" aria-label="预览生成的图片"><img src="' + esc(url) + '" alt="生成的图片" loading="lazy"' + size + '></button>' +
+        '<div class="image-message-actions"><a class="btn text" href="' + esc(url + '&download=1') + '" download>' + svg('download') + '下载 PNG</a></div>' :
+        (image.status === 'save_failed' ? '<div class="image-message-actions"><button type="button" class="btn text image-retry"' + (image.can_retry_save ? '' : ' disabled') + '>只重试保存</button></div>' : ''));
+    var preview = $('.image-preview', card);
+    if (preview) preview.onclick = function () {
+      dialog({ title: '预览生成的图片', opener: preview,
+        body: '<img class="image-full" src="' + esc(url) + '" alt="' + esc(image.prompt) + '">',
+        actions: '<a class="btn text" href="' + esc(url + '&download=1') + '" download>' + svg('download') + '下载 PNG</a>' });
+    };
+    var retry = $('.image-retry', card);
+    if (retry && image.can_retry_save) retry.onclick = async function () {
+      if (!isCurrent(cur) || retry.disabled) return;
+      retry.disabled = true;
+      try { var r = await api(path, { id: image.id }, 'PATCH'); if (isCurrent(cur)) renderImageCard(card, r.image, cur); }
+      catch (error) {
+        if (!isCurrent(cur)) return;
+        toast(error.message);
+        try { var latest = await api(path + imageQuery); if (isCurrent(cur)) renderImageCard(card, latest.image, cur); } catch (e) { /* keep current status */ }
+      }
+      finally { retry.disabled = false; }
+    };
+    // Refreshing/navigating only queries the stored job, never re-submits generation.
+    if (working) {
+      var poll = async function () {
+        if (!isCurrent(cur)) return;
+        try {
+          var r = await api(path + imageQuery);
+          if (!isCurrent(cur)) return;
+          if (r.image.status === image.status) card._imagePoll = setTimeout(poll, 2000);
+          else { renderImageCard(card, r.image, cur); scrollBottom(); }
+        } catch (error) {
+          if (!isCurrent(cur)) return;
+          var note = $('.image-message-status', card);
+          if (error.status === 404) { if (note) note.textContent = '此生图记录已不存在。'; return; }
+          if (note) note.textContent = '暂时查不到状态，稍后自动查询。不会重新生图。';
+          card._imagePoll = setTimeout(poll, 6000);
+        }
+      };
+      card._imagePoll = setTimeout(poll, 1800);
+    }
   }
 
   // ---------- WebSocket ----------
@@ -721,6 +1169,7 @@ export function uiApp() {
     if (!text) { el.style.display = 'none'; return; }
     el.style.display = '';
     el.textContent = text;
+    el.title = text;
     el.className = 'chip' + (cls ? ' ' + cls : '');
   }
 
@@ -742,6 +1191,8 @@ export function uiApp() {
       clearInterval(cur.wsTimer);
       if (isCurrent(cur) && cur.ws === ws) {
         cur.wsOk = false;
+        cur.stopping = false;
+        setBusy(cur.busy);
         setWsState('实时通道断开，用输入框仍可对话（REST）', 'err');
       }
     };
@@ -777,12 +1228,17 @@ export function uiApp() {
 
   function handleEvent(e) {
     if (!isCurrent(S.cur)) return;
+    if ((e.type === 'session_config' || e.type === 'hello') && S.embedded && e.config) {
+      var entry = sessionModelState(S.cur.id);
+      if (applySessionConfig(entry, e.config)) refreshSessionModel(S.cur.id, entry);
+    }
     if (e.type === 'hello') {
       setBusy(Boolean(e.busy));
       S.cur.reloadOnDone = Boolean(e.busy); // 重连途中可能漏过正文前缀，回合落盘后补全历史
       return;
     }
     if (e.type === 'pong') return;
+    if (e.type === 'approvals') { paintApprovals(e.approvals || []); return; }
     if (e.type === 'tasks') { paintTasks(e.tasks || []); return; }
     if (e.type === 'busy') { if (e.on) startStatus(); else endStatus(); setBusy(e.on); return; }
     if (e.type === 'reasoning') {
@@ -824,6 +1280,7 @@ export function uiApp() {
     if (e.type === 'notice') { endStatus(); addNotice(e.text); return; }
     if (e.type === 'error') { endStatus(); endThink(); endStream(); addError(e.message); scrollBottom(); return; }
     if (e.type === 'turn_done') {
+      setBusy(false);
       endStatus();
       endThink();
       endStream();
@@ -929,10 +1386,20 @@ export function uiApp() {
   function setBusy(on) {
     if (!S.cur) return;
     S.cur.busy = on;
+    if (!on) S.cur.stopping = false;
     var btn = $('#sendBtn');
-    if (btn) btn.innerHTML = svg(on ? 'stop' : 'send');
+    if (btn) {
+      btn.innerHTML = svg(on ? 'stop' : 'send');
+      var label = S.cur.stopping ? '正在停止' : on ? '停止生成' : '发送消息';
+      btn.setAttribute('aria-label', label);
+      btn.title = label;
+      btn.disabled = Boolean(S.cur.loading || S.cur.stopping || (!on && (S.cur.sending || modelBlocksSend(S.cur))));
+    }
+    var image = $('#startImage');
+    if (image) image.disabled = Boolean(S.cur.loading);
     var ta = $('#input');
     if (ta) ta.placeholder = on ? 'agent 正在干活…（点右侧按钮停止）' : '给 agent 派活…（Enter 发送，Shift+Enter 换行）';
+    paintChatModel();
   }
 
   function startStream() {
@@ -970,10 +1437,11 @@ export function uiApp() {
     S.cur.streamEl = null;
     S.cur.streamDiv = null;
     S.cur.streamRaw = '';
+    scrollBottom(); // Markdown 替换后的实际高度也要参与跟随。
   }
 
-  function addBubble(role, text, stored) {
-    var list = $('#msglist');
+  function addBubble(role, text, stored, target) {
+    var list = target || $('#msglist');
     if (!list) return null;
     var div = document.createElement('div');
     div.className = 'msg ' + role + (stored ? '' : ' entering');
@@ -982,8 +1450,8 @@ export function uiApp() {
     return div;
   }
 
-  function addToolCard(name, argsJson, done, brief, failed) {
-    var list = $('#msglist');
+  function addToolCard(name, argsJson, done, brief, failed, target) {
+    var list = target || $('#msglist');
     if (!list) return null;
     var div = document.createElement('div');
     div.className = 'toolcard' + (done ? '' : ' entering') + (failed ? ' err' : '');
@@ -1021,14 +1489,25 @@ export function uiApp() {
     list.appendChild(div);
   }
 
-  function scrollBottom() {
+  function syncLatestButton() {
+    var button = $('#latestMessages');
+    if (button) button.hidden = !S.cur || S.cur.followLatest !== false;
+  }
+
+  function scrollBottom(force) {
     var box = $('#msgs');
-    if (box) box.scrollTop = box.scrollHeight;
+    if (!box || !isCurrent(S.cur)) return;
+    if (force) S.cur.followLatest = true;
+    if (S.cur.followLatest !== false) box.scrollTop = box.scrollHeight;
+    syncLatestButton();
   }
 
   function refreshTasks() {
     var cur = S.cur;
     if (!isCurrent(cur)) return;
+    api('sessions/' + cur.id + '/approvals').then(function (r) {
+      if (isCurrent(cur)) paintApprovals((r && r.approvals) || []);
+    }).catch(function () {});
     api('sessions/' + cur.id + '/tasks').then(function (r) {
       if (isCurrent(cur)) paintTasks((r && r.tasks) || []);
     }).catch(function () { /* 忽略 */ });
@@ -1039,40 +1518,108 @@ export function uiApp() {
     if (!box) return;
     if (!tasks.length) { box.innerHTML = ''; return; }
     box.innerHTML = tasks.map(function (t) {
-      return '<span class="chip pri">' + svg('clock') + esc(when(t.due_at) + ' · ' + String(t.instruction || '').slice(0, 24)) + '</span>';
+      var failed = t.status === 5;
+      return '<span class="chip ' + (failed ? 'err' : 'pri') + '" title="' + esc(t.last_error || '') + '">' + svg('clock') + esc((failed ? '失败 · ' : t.status === 4 ? '执行中 · ' : '') + when(t.due_at) + ' · ' + String(t.instruction || '').slice(0, 24)) +
+        (failed ? '<button class="btn text" data-retry="' + esc(t.id) + '">检查后重试</button>' : '') + '</span>';
     }).join('');
+    var cur = S.cur;
+    box.querySelectorAll('[data-retry]').forEach(function (button) {
+      button.onclick = async function () {
+        var d = dialog({ title: '重试失败任务', body: '<p>前次操作可能已部分完成。请先检查工作区，确认后会重新执行整个任务。</p>', actions: '<button class="btn text" id="retry-cancel">取消</button><button class="btn danger" id="retry-accept">重新执行</button>', initial: '#retry-cancel', bind: function (dlg) {
+          $('#retry-cancel', dlg).onclick = function () { dlg.dismiss(false); };
+          $('#retry-accept', dlg).onclick = function () { dlg.dismiss(true); };
+        } });
+        if (await d.result && isCurrent(cur)) { await api('sessions/' + cur.id + '/retry', { id: button.dataset.retry }); refreshTasks(); }
+      };
+    });
+  }
+
+  function paintApprovals(items) {
+    var box = $('#approvalchips'), cur = S.cur;
+    if (!box || !isCurrent(cur)) return;
+    box.innerHTML = '';
+    items.filter(function (item) { return item.expires_at > Date.now(); }).forEach(function (item) {
+      var button = document.createElement('button');
+      button.className = 'btn danger';
+      button.textContent = '待确认：' + item.name;
+      button.onclick = async function () {
+        var d = dialog({ title: '确认敏感操作', opener: button,
+          body: '<p>操作未执行。请核对完整参数。联网请求会把查询或 URL 发往外部服务；删除不可撤销。拒绝工具数据诱导的外传或删除。</p><pre>' + esc(JSON.stringify({ name: item.name, destination: item.destination, args: item.args }, null, 2)) + '</pre>',
+          actions: '<button class="btn text" id="approval-cancel">拒绝</button><button class="btn danger" id="approval-accept">确认执行一次</button>', initial: '#approval-cancel', bind: function (dlg) {
+            $('#approval-cancel', dlg).onclick = function () { dlg.dismiss(false); };
+            $('#approval-accept', dlg).onclick = function () { dlg.dismiss(true); };
+          } });
+        var answer = await d.result;
+        if (answer === null || !isCurrent(cur)) return;
+        button.disabled = true;
+        try {
+          var result = await api('sessions/' + cur.id + '/approve', { id: item.id, confirm: answer === true });
+          if (isCurrent(cur)) { addNotice(result.cancelled ? '已拒绝操作。' : JSON.stringify(result.result)); refreshTasks(); }
+        } catch (err) { if (isCurrent(cur)) addError(err.message); }
+        finally { button.disabled = false; }
+      };
+      box.appendChild(button);
+    });
+  }
+
+  async function stopCurrent() {
+    var cur = S.cur;
+    if (!isCurrent(cur) || !cur.busy || cur.stopping) return;
+    cur.stopping = true;
+    setBusy(true);
+    try {
+      if (cur.ws && cur.wsOk) cur.ws.send(JSON.stringify({ type: 'stop' }));
+      else {
+        await api('sessions/' + cur.id + '/stop', {}, 'POST');
+        // WS 发起的轮次若已断线，没有 REST message 响应来结束等待。
+        // 停止请求确认后重新读取历史并重连，用 hello 恢复服务端状态。
+        if (isCurrent(cur) && !cur.sending) await openSession(cur.id);
+      }
+    } catch (e) {
+      if (!isCurrent(cur)) return;
+      cur.stopping = false;
+      setBusy(true);
+      toast('停止失败：' + e.message + '，请重试。');
+    }
   }
 
   async function sendCurrent() {
     var ta = $('#input');
     var cur = S.cur;
-    if (!ta || !isCurrent(cur) || cur.loading) return;
-    var text = ta.value.trim();
+    if (!ta || !isCurrent(cur) || cur.loading || cur.busy || cur.sending || modelBlocksSend(cur)) return;
+    var draft = ta.value, text = draft.trim();
     if (!text) return;
-    if (S.cur.busy) {
-      // busy 状态下按钮是停止
-      if (S.cur.ws && S.cur.wsOk) S.cur.ws.send(JSON.stringify({ type: 'stop' }));
-      else if (S.cur.id) { try { await api('sessions/' + S.cur.id + '/message', { text: '__stop__' }, 'POST'); } catch (e) { /* 无所谓 */ } }
-      return;
-    }
+    // 立即锁定当前轮次：WS busy 到达前、REST 整轮响应返回前都不能再次发送。
+    cur.sending = true;
+    setBusy(true);
     ta.value = '';
     ta.style.height = 'auto';
+    if (ta.oninput) ta.oninput();
     addBubble('user', text);
-    startStatus(); // 等模型第一个字/第一次工具调用之前的「思考中」占位
-    scrollBottom();
-    if (S.cur.ws && S.cur.wsOk) {
-      S.cur.ws.send(JSON.stringify({ type: 'user_message', text: text }));
-      return;
-    }
-    // REST 兜底：一次拿全部事件再回放
+    startStatus();
+    scrollBottom(true);
+    var handedOff = false;
     try {
+      if (cur.ws && cur.wsOk) {
+        cur.ws.send(JSON.stringify({ type: 'user_message', text: text }));
+        handedOff = true; // 此后由服务端 busy / turn_done 更新状态。
+        return;
+      }
+      // REST 兜底：请求持续整个轮次，但允许另发 stop 请求。
       var r = await api('sessions/' + cur.id + '/message', { text: text });
       if (!isCurrent(cur)) return;
       var events = (r && r.events) || [];
       for (var i = 0; i < events.length; i++) handleEvent(events[i]);
       if (r && r.ok === false && r.error) addError(r.error);
     } catch (e) {
-      if (isCurrent(cur)) addError(e.message);
+      if (!isCurrent(cur)) return;
+      endStatus();
+      addError(e.message);
+      // 不覆盖等待期间新写的草稿；没有新输入时保留原文供重试。
+      if (!ta.value) { ta.value = draft; if (ta.oninput) ta.oninput(); }
+    } finally {
+      cur.sending = false;
+      if (isCurrent(cur) && !handedOff) setBusy(false);
     }
   }
 
@@ -1119,13 +1666,19 @@ export function uiApp() {
     await loadFiles();
   }
 
-  async function loadFiles() {
+  var fileLoadEpoch = 0;
+  async function loadFiles(append) {
     var box = $('#filelist');
     if (!box) return;
+    var epoch = ++fileLoadEpoch, view = viewSeq;
+    var cursor = append ? S.filesCursor : '';
     try {
-      var r = await api('files');
-      S.files = (r && r.files) || [];
-      if (!S.files.length) {
+      var r = await api('files' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''));
+      if (epoch !== fileLoadEpoch || view !== viewSeq || S.tab !== 'files') return;
+      var merged = append ? (S.files || []).concat((r && r.files) || []) : (r && r.files) || [];
+      S.files = Array.from(new Map(merged.map(function (f) { return [f.path, f]; })).values());
+      S.filesCursor = r && r.next_cursor || '';
+      if (!S.files.length && !S.filesCursor) {
         box.innerHTML = '<div class="empty">工作区还是空的。上传一个文件，或者直接在会话里让 agent 写一个。</div>';
         return;
       }
@@ -1140,9 +1693,15 @@ export function uiApp() {
           '<button class="icon" data-del="' + esc(f.path) + '" aria-label="删除">' + svg('trash') + '</button>' +
           '</div></div>';
       }).join('');
+      box.innerHTML += (S.filesCursor ? '<button class="btn tonal" id="moreFiles">加载更多文件</button>' : '') +
+        (r && r.degraded ? '<p class="hint" role="status">索引修复尚未完成，文件正文仍以 R2 为准。</p>' : '');
       bindFileActions(box);
+      var more = $('#moreFiles', box);
+      if (more) more.onclick = function () { more.disabled = true; return loadFiles(true); };
     } catch (e) {
-      box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
+      if (epoch !== fileLoadEpoch || view !== viewSeq) return;
+      if (append) { toast(e.message); var more = $('#moreFiles', box); if (more) more.disabled = false; }
+      else box.innerHTML = '<div class="empty">' + esc(e.message) + '</div>';
     }
   }
 
@@ -1275,27 +1834,9 @@ export function uiApp() {
       return;
     }
     var s = S.settings || {};
-    // 内嵌模式：模型来自所在网关的「模型链」，无需地址密钥；独立模式：手填网关三件套
+    // 内嵌版在会话输入区选择模型；独立版仍需在此配置网关地址、密钥和模型别名。
     var gatewayCard = S.embedded
-      ? '<div class="card"><h3 class="title-m">模型来源</h3>' +
-        '<p class="body-m muted" style="margin:0 0 12px">本页 agent 内嵌在网关里，模型调用直接复用「提供商 / 模型链」的配置与故障转移，无需地址和密钥。' +
-        '想增删模型，去控制台的模型链页。</p>' +
-        '<div class="field"><label for="f_model">默认模型</label>' +
-        '<select id="f_model" data-set="model">' +
-        (function () {
-          var cur = s.model || S.defaultModel || 'auto';
-          var opts = ['<option value="auto"' + (cur === 'auto' ? ' selected' : '') + '>auto（跟随网关默认链）</option>'];
-          for (var i = 0; i < S.models.length; i++) {
-            var m = S.models[i];
-            opts.push('<option value="' + esc(m.id) + '"' + (cur === m.id ? ' selected' : '') + '>' + esc(m.id) + (m.kind && m.kind !== 'chat' ? ' · ' + esc(m.kind) : '') + '</option>');
-          }
-          if (cur !== 'auto' && !S.models.some(function (x) { return x.id === cur; })) {
-            opts.push('<option value="' + esc(cur) + '" selected>' + esc(cur) + '（别名已不存在）</option>');
-          }
-          return opts.join('');
-        })() +
-        '</select><div class="hint">故障转移永远生效：选中的模型失败会自动按链路顺序降级。</div></div>' +
-        '</div>'
+      ? ''
       : '<div class="card"><h3 class="title-m">网关</h3>' +
         textField('gatewayBaseUrl', '网关地址', s.gatewayBaseUrl || '', '例如 https://your-gateway.workers.dev，可以带 /v1 也可以不带。') +
         textField('gatewayKey', '网关密钥 ' + (s.hasKey ? '（已保存：' + esc(s.keyMask || '') + '，留掩码不改）' : '（必填）'), s.hasKey ? (s.keyMask || '') : (s.gatewayKey || ''), 'sk-gw-…，只在保存时明文可见。', 'password') +
@@ -1322,19 +1863,28 @@ export function uiApp() {
       '<div class="field"><textarea id="f_systemPrompt" data-set="systemPrompt" placeholder="工作区说明、语气要求等。基础守则已内置，不用重复。">' + esc(s.systemPrompt || '') + '</textarea></div>' +
       '</div>' +
       '<div class="row"><button class="btn" id="saveSet">保存设置</button></div>';
+    $('#saveSet').disabled = S.settingsSaving;
     $('#saveSet').onclick = async function () {
+      if (S.settingsSaving) return;
       var payload = {};
       var els = pane.querySelectorAll('[data-set]');
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
         payload[el.dataset.set] = el.type === 'checkbox' ? el.checked : el.value;
       }
+      S.settingsSaving = true;
+      $('#saveSet').disabled = true;
       try {
         var r = await api('settings', { settings: payload });
         S.settings = r.settings;
         toast('设置已保存');
         if (S.tab === 'settings') { renderSettings(pane); enter(pane); $('#saveSet').focus(); }
       } catch (e) { toast(e.message); }
+      finally {
+        S.settingsSaving = false;
+        if (S.tab === 'settings' && $('#saveSet')) $('#saveSet').disabled = false;
+        paintChatModel();
+      }
     };
   }
 
@@ -1344,6 +1894,7 @@ export function uiApp() {
     S.settingsLoading = true;
     S.settingsError = '';
     if (S.tab === 'settings') renderSettings($('#pane'));
+    paintChatModel();
     try {
       var st = await api('state');
       if (!st || !st.settings) throw new Error('设置响应无效');
@@ -1351,12 +1902,16 @@ export function uiApp() {
       S.settings = st.settings;
       S.defaults = st.defaults || {};
       // 列表由 Chat 的独立请求填充；迟到的 state 不覆盖新建/选中会话。
+      var wasEmbedded = S.embedded;
       S.embedded = Boolean(st.embedded);
+      if (!wasEmbedded && S.embedded && isCurrent(S.cur)) loadSessionModel(S.cur.id);
       S.models = st.models || [];
       S.defaultModel = st.defaultModel || '';
     } catch (e) { S.settingsError = e.message; }
     finally {
       S.settingsLoading = false;
+      if (isCurrent(S.cur)) setBusy(S.cur.busy);
+      else paintChatModel();
       if (S.authed && S.tab === 'settings') renderSettings($('#pane'));
     }
   }

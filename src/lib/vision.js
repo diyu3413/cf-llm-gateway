@@ -2,6 +2,8 @@
 
 import { providerOf, getCooldown, markFailure, clearFailure } from './chain.js';
 import { countCjk } from './usage.js';
+import { modelCapability } from './caps.js';
+import { isGeminiNative } from './providers.js';
 
 class VisionPreprocessingError extends Error {}
 
@@ -20,7 +22,7 @@ export const VISION_LIMITS = Object.freeze({
 
 export function hasVisionCapability(model) {
   // 缺失保守视为不支持；显式 false 不能被名称推断覆盖。
-  return Boolean(model && model.caps && model.caps.vision === true);
+  return modelCapability(model, 'vision');
 }
 
 export function resolveVisionModel(config) {
@@ -35,6 +37,7 @@ export function resolveVisionModel(config) {
   let usable = false;
   try { usable = ['http:', 'https:'].includes(new URL(provider && provider.baseUrl).protocol); } catch { /* 无效 URL */ }
   if (!provider || provider.enabled === false || !usable) throw new VisionPreprocessingError('视觉模型的提供商缺失、停用或 URL 无效');
+  if (isGeminiNative(provider)) throw new VisionPreprocessingError('Gemini 原生图片直连不用于视觉委派');
   return { model, provider };
 }
 

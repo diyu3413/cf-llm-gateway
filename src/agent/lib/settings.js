@@ -18,14 +18,16 @@ export const DEFAULT_AGENT_SETTINGS = {
 
 const SETTINGS_KEY = 'agent';
 
-export async function getSettings(db) {
+export async function getSettings(db, { strict = false } = {}) {
   const out = { ...DEFAULT_AGENT_SETTINGS };
   try {
     const { results } = await db.prepare('SELECT k, v FROM settings').all();
     for (const row of results || []) {
       if (row.k in out) out[row.k] = row.v;
     }
-  } catch {
+  } catch (err) {
+    // 会话首次固定模型时，不把一次读取异常误保存成永久默认值。
+    if (strict) throw err;
     /* 表还没建（没跑 migration）就先用默认值 */
   }
   // 数值字段从 D1 读出来是字符串，转回来；布尔同理（'false' 字符串 !== false，必须归一）

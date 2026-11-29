@@ -7,6 +7,7 @@
 // 配置，免费额度内随便用。两个工具都可独立开关。
 
 import { truncateChars } from './textutil.js';
+import { readTextBody } from './http.js';
 
 export function webSearchEnabled(settings) {
   return Boolean(settings && settings.webSearchUrl);
@@ -75,9 +76,10 @@ async function webSearch(args, settings) {
         ...(settings.webSearchKey ? { Authorization: 'Bearer ' + settings.webSearchKey } : {}),
       },
       body: JSON.stringify({ query, max_results: 5 }),
+      redirect: 'error',
       signal: ctrl.signal,
     });
-    const text = await res.text();
+    const text = await readTextBody(res, 1_000_000);
     if (!res.ok) return { ok: false, error: '搜索接口返回 ' + res.status + '：' + truncateChars(text, 200) };
     let data;
     try {
@@ -118,11 +120,10 @@ async function webFetch(args) {
         'User-Agent': 'Mozilla/5.0 (compatible; cf-agent-web/1.0)',
         Accept: 'text/html,application/xhtml+xml,text/plain,text/markdown,*/*;q=0.8',
       },
-      redirect: 'follow',
+      redirect: 'error', // 必须重新确认重定向目的地，不能自动携带参数跳转
       signal: ctrl.signal,
     });
-    let raw = await res.text();
-    if (raw.length > 1_000_000) raw = raw.slice(0, 1_000_000);
+    const raw = await readTextBody(res, 1_000_000);
     const ct = (res.headers.get('content-type') || '').toLowerCase();
     const content = ct.includes('html') ? htmlToText(raw) : raw;
     if (!content.trim()) {

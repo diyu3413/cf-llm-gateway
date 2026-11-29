@@ -68,7 +68,7 @@ async function main() {
   for (const scene of ['models', 'chat']) {
     ok('off ' + scene + ' 不添加指纹', Object.keys(getClientProfileHeaders('off', { scene, protocol: 'anthropic' })).length === 0);
     const core = getClientProfileHeaders('claude-code', { scene });
-    ok('Claude Code ' + scene + ' OpenAI 核心 UA/x-app', core['User-Agent'] === 'claude-cli/2.1.288 (external, cli)' && core['x-app'] === 'cli');
+    ok('Claude Code ' + scene + ' OpenAI 核心 UA/x-app', core['User-Agent'] === 'claude-cli/2.1.332 (external, cli)' && core['x-app'] === 'cli');
     ok('Claude Code ' + scene + ' Stainless 全套', core['X-Stainless-Lang'] === 'js' && core['X-Stainless-Package-Version'] === '0.129.0' &&
       core['X-Stainless-Runtime'] === 'node' && core['X-Stainless-Runtime-Version'] === 'v22.0.0' && core['X-Stainless-OS'] === 'Linux' &&
       core['X-Stainless-Arch'] === 'x64' && core['X-Stainless-Timeout'] === '600' && core['X-Stainless-Retry-Count'] === '0');
@@ -84,11 +84,11 @@ async function main() {
     ok(authStyle + ' 鉴权方式不被档案替换也不误判为 Anthropic 协议', Object.entries(auth).every(([k, v]) => profiled.get(k) === v) && !profiled.has('anthropic-beta') && !profiled.has('anthropic-version'));
   }
   const codexHeaders = getClientProfileHeaders('codex');
-  ok('Codex 版本和 originator', codexHeaders['User-Agent'] === 'codex_cli_rs/0.160.0 (Linux; x64)' && codexHeaders.originator === 'codex_cli_rs' && codexHeaders.version === '0.160.0');
+  ok('Codex 版本和 originator', codexHeaders['User-Agent'] === 'codex_cli_rs/0.172.0 (Linux; x64)' && codexHeaders.originator === 'codex_cli_rs' && codexHeaders.version === '0.172.0');
   ok('OpenCode 桥接 UA', getClientProfileHeaders('opencode')['User-Agent'] === 'opencode/1.0');
-  ok('Gemini 无模型名用 default', getClientProfileHeaders('gemini-cli')['User-Agent'] === 'GeminiCLI/0.28.0/default (linux; x64)');
-  ok('Gemini 拉模型不使用聊天模型名', getClientProfileHeaders('gemini-cli', { scene: 'models', model: 'ignored' })['User-Agent'] === 'GeminiCLI/0.28.0/default (linux; x64)');
-  ok('Gemini 聊天含上游模型名', getClientProfileHeaders('gemini-cli', { model: 'gemini-2.5-pro' })['User-Agent'] === 'GeminiCLI/0.28.0/gemini-2.5-pro (linux; x64)');
+  ok('Gemini 无模型名用 default', getClientProfileHeaders('gemini-cli')['User-Agent'] === 'GeminiCLI/0.71.1/default (linux; x64; terminal)');
+  ok('Gemini 拉模型不使用聊天模型名', getClientProfileHeaders('gemini-cli', { scene: 'models', model: 'ignored' })['User-Agent'] === 'GeminiCLI/0.71.1/default (linux; x64; terminal)');
+  ok('Gemini 聊天含上游模型名', getClientProfileHeaders('gemini-cli', { model: 'gemini-2.5-pro' })['User-Agent'] === 'GeminiCLI/0.71.1/gemini-2.5-pro (linux; x64; terminal)');
   ok('Gemini 手填模型名安全编码', getClientProfileHeaders('gemini-cli', { model: '中文\r\n' })['User-Agent'].includes('%0D%0A'));
   const changedHeaders = getClientProfileHeaders('claude-code'); changedHeaders['x-app'] = 'changed';
   ok('返回头集合独立且常量只读', getClientProfileHeaders('claude-code')['x-app'] === 'cli' && Object.isFrozen(CLIENT_PROFILES['claude-code']));
@@ -96,7 +96,7 @@ async function main() {
   ok('off 保留原请求头字节与顺序', JSON.stringify(buildUpstreamHeaders(customProvider, 'off', {}, { Accept: 'application/json' })) ===
     JSON.stringify({ Accept: 'application/json', ...buildAuthHeaders(customProvider) }));
   const fingerprintWins = new Headers(buildUpstreamHeaders({ ...customProvider, extraHeaders: {} }, 'claude-code'));
-  ok('指纹覆盖同名不同大小写鉴权头', fingerprintWins.get('user-agent') === 'claude-cli/2.1.288 (external, cli)');
+  ok('指纹覆盖同名不同大小写鉴权头', fingerprintWins.get('user-agent') === 'claude-cli/2.1.332 (external, cli)');
   const userWins = new Headers(buildUpstreamHeaders(customProvider, 'claude-code', {}, { Accept: 'application/json' }));
   ok('用户头最后覆盖且无逗号拼接', userWins.get('user-agent') === 'user-override' && userWins.get('x-app') === 'custom' && userWins.get('accept') === 'custom/type' && !userWins.has('x-ignore'));
 
@@ -291,6 +291,42 @@ async function main() {
   await r.text();
   ok('forwardOnce 用户头最后覆盖', upstreamRequests.at(-1).headers.get('user-agent') === 'handwritten-client' && upstreamRequests.at(-1).headers.get('authorization') === 'Bearer handwritten-key' && upstreamRequests.at(-1).headers.get('accept') === 'application/custom');
   await call('/admin/api/providers/save', { method: 'POST', body: JSON.stringify({ provider: { id: provA.id, type: 'deepseek', name: provA.name, baseUrl: provA.baseUrl, extraHeaders: {} } }) });
+  await call('/admin/api/settings/save', { method: 'POST', body: JSON.stringify({ settings: { ...st2.config.settings, cooldownSeconds: 0, upstreamClientProfile: 'off' } }) });
+
+  console.log('\n[6c] GPT-6.2 的上游版本门槛（模拟中转，非线上验收）');
+  await call('/admin/api/settings/save', { method: 'POST', body: JSON.stringify({ settings: { strictModelRouting: true, upstreamClientProfile: 'codex' } }) });
+  const modernCodex = (headers) => headers.get('user-agent') === 'codex_cli_rs/0.172.0 (Linux; x64)' &&
+    headers.get('version') === '0.172.0' && headers.get('originator') === 'codex_cli_rs';
+  upstream = (url, init) => {
+    // 用独立的上游契约验证构建产物，不能从被测 getClientProfileHeaders 推导期望值。
+    if (!modernCodex(new Headers(init.headers))) return Response.json({ error: { code: 'auth_unavailable', message: 'mock client version rejected' } }, { status: 503 });
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: 'gpt-6.2-sol' }, { id: 'gpt-6.2-astra' }] });
+    const body = JSON.parse(init.body);
+    return Response.json({ id: 'codex62', object: 'chat.completion', model: body.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: 'codex62-ok' }, finish_reason: 'stop' }] });
+  };
+  await call('/admin/api/providers/save', { method: 'POST', body: JSON.stringify({ provider: { id: provA.id, type: 'deepseek', name: provA.name, baseUrl: provA.baseUrl,
+    extraHeaders: { 'User-Agent': 'codex_cli_rs/0.160.0 (Linux; x64)', version: '0.160.0' } } }) });
+  r = await call('/admin/api/providers/discover', { method: 'POST', body: JSON.stringify({ id: provA.id }) });
+  ok('手填旧版本仍会覆盖新版并被模拟上游拒绝', !(await r.json()).ok && upstreamRequests.at(-1).headers.get('version') === '0.160.0');
+  await call('/admin/api/providers/save', { method: 'POST', body: JSON.stringify({ provider: { id: provA.id, type: 'deepseek', name: provA.name, baseUrl: provA.baseUrl, extraHeaders: {} } }) });
+  r = await call('/admin/api/providers/discover', { method: 'POST', body: JSON.stringify({ id: provA.id }) });
+  const codex62Catalog = await r.json();
+  ok('移除旧头后，新版 Codex 档案可发现两个 GPT-6.2 模型', codex62Catalog.ok && codex62Catalog.models.length === 2 && modernCodex(upstreamRequests.at(-1).headers));
+  for (const modelName of ['gpt-6.2-sol', 'gpt-6.2-astra']) {
+    await call('/admin/api/models/save', { method: 'POST', body: JSON.stringify({ model: { id: m1.id, model: modelName } }) });
+    r = await call('/admin/api/models/test', { method: 'POST', body: JSON.stringify({ id: m1.id }) });
+    ok(modelName + ' 独立测试发送新版 Codex 头和原模型名', (await r.json()).ok && upstreamRequests.at(-1).body.model === modelName && modernCodex(upstreamRequests.at(-1).headers));
+    for (const path of ['/v1/chat/completions', '/v1/responses']) {
+      const before = upstreamRequests.length;
+      const payload = path.endsWith('/responses') ? { input: 'ping' } : { messages: [{ role: 'user', content: 'ping' }] };
+      r = await call(path, { method: 'POST', headers: authed, body: JSON.stringify({ model: m1.alias, ...payload }) });
+      const content = await r.text(), request = upstreamRequests.at(-1);
+      ok(modelName + ' ' + path + ' 用新版头直达目标，无降级掩盖', r.status === 200 && content.includes('codex62-ok') &&
+        upstreamRequests.length === before + 1 && request.body.model === modelName && modernCodex(request.headers));
+    }
+  }
+  await call('/admin/api/models/save', { method: 'POST', body: JSON.stringify({ model: { id: m1.id, model: m1.model } }) });
   await call('/admin/api/settings/save', { method: 'POST', body: JSON.stringify({ settings: { ...st2.config.settings, cooldownSeconds: 0, upstreamClientProfile: 'off' } }) });
 
   console.log('\n[7] 逐层故障转移');

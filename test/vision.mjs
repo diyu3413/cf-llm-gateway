@@ -302,7 +302,7 @@ await test('non-chat main candidate cannot use successful OCR to legitimize an i
   const result = await chainCall(config);
   assert.equal(result.ok, true);
   assert.deepEqual(hits.map((h) => h.body.model), ['native-upstream']);
-  assert.equal(result.attempts[0].phase, 'vision_preprocessing');
+  assert.equal(result.attempts.length, 0); // Incompatible candidates are excluded before dispatch.
 });
 
 console.log('\n[Vision source: candidate-level policy, pinned transport and failover]');
@@ -386,6 +386,18 @@ await test('missing legacy vision capability also delegates rather than guessing
   const result = await chainCall(config);
   assert.equal(result.ok, true);
   assert.deepEqual(hits.map((h) => h.body.model), ['vision-upstream', 'gemini-vision']);
+  assert.equal(imageParts(hits[1].body).length, 0);
+});
+await test('confirmed non-vision main model receives only text when the confirmed auxiliary handles images', async () => {
+  const config = fixture(); upstream = succeed;
+  config.models[0].caps.vision = true; // An old hint cannot override the new denial.
+  config.models[0].capabilityPolicy = { vision: 'unsupported' };
+  const vision = config.models.find(m => m.id === 'vision');
+  vision.caps.vision = false;
+  vision.capabilityPolicy = { vision: 'supported' };
+  const result = await chainCall(config);
+  assert.equal(result.ok, true);
+  assert.deepEqual(hits.map(h => h.body.model), ['vision-upstream', 'text-upstream']);
   assert.equal(imageParts(hits[1].body).length, 0);
 });
 await test('auxiliary context budget clips quoted input without losing any image', async () => {
@@ -890,6 +902,9 @@ if (process.env.VISION_TEST_SOURCE_ONLY !== '1') {
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('X-Gateway-Attempts'), '2');
     assert.equal(res.headers.get('X-Gateway-Vision-Attempts'), '1');
+    assert.equal(res.headers.get('X-Gateway-Upstream-HTTP-Calls'), '3');
+    assert.equal(res.headers.get('X-Gateway-Workers-AI-Runs'), '0');
+    assert.equal(res.headers.get('X-Gateway-Skipped-Candidates'), '0');
     assert.deepEqual(hits.map((h) => h.body.model), ['vision-upstream', 'text-upstream', 'text-two-upstream']);
     assert.deepEqual(hits[1].body.messages, hits[2].body.messages);
   });

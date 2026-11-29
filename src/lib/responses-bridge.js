@@ -1,7 +1,7 @@
 // Chat Completions ⇄ Responses；只处理无状态、客户端提供的消息历史。
 
 export function normalizeProviderProtocol(value) {
-  return value === 'responses' ? 'responses' : 'chat';
+  return value === 'responses' || value === 'gemini-native' ? value : 'chat';
 }
 
 function responsesInputContent(content, role = 'user') {
@@ -55,6 +55,9 @@ export function chatToResponses(body) {
   for (const key of ['stream', 'parallel_tool_calls']) {
     if (body[key] != null) out[key] = body[key];
   }
+  // 思考请求参数：o 系/部分 Responses 上游默认不回传思考内容（只给 reasoning_tokens 计数），
+  // 客户端显式要求 summary 时透传，让上游把思考文本放进 reasoning 输出项/事件。
+  if (body.reasoning && typeof body.reasoning === 'object') out.reasoning = body.reasoning;
   // Responses 硬性范围：temperature [0, 2]、top_p [0, 1]；仅在桥接层钳制。
   for (const [key, max] of [['temperature', 2], ['top_p', 1]]) {
     if (body[key] != null) out[key] = Math.min(max, Math.max(0, body[key]));
@@ -105,7 +108,14 @@ export function responsesToChat(response, model = '') {
   const text = [];
   const calls = [];
   let refusal = '';
+  let reasoning = '';
   for (const item of response.output || []) {
+    if (item.type === 'reasoning') {
+      // 思考输出项：summary（OpenAI）与 content（reasoning_text 变体）都可能携带，映射回 DeepSeek 风格 reasoning_content
+      for (const part of item.summary || []) if (part.type === 'summary_text') reasoning += part.text || '';
+      for (const part of item.content || []) if (part.type === 'reasoning_text') reasoning += part.text || '';
+      continue;
+    }
     if (item.type === 'message') {
       for (const part of item.content || []) {
         if (part.type === 'output_text') text.push(part.text || '');
@@ -118,7 +128,8 @@ export function responsesToChat(response, model = '') {
   return { id: response.id || 'chatcmpl-responses', object: 'chat.completion', created: response.created_at || 0,
     model: response.model || model,
     choices: [{ index: 0, message: { role: 'assistant', content: text.length ? text.join('') : calls.length || refusal ? null : '',
-      ...(calls.length ? { tool_calls: calls } : {}), ...(refusal ? { refusal } : {}) }, finish_reason: responsesFinishReason(response, calls.length > 0) }],
+      ...(calls.length ? { tool_calls: calls } : {}), ...(refusal ? { refusal } : {}), ...(reasoning ? { reasoning_content: reasoning } : {}) },
+      finish_reason: responsesFinishReason(response, calls.length > 0) }],
     ...(response.usage ? { usage: responsesUsage(response.usage) } : {}) };
 }
 
@@ -129,6 +140,17 @@ export function streamResponsesToChat(readable, model = '') {
   let response = { model }, started = false, terminal = false, failed = false;
   const tools = new Map(); // Responses output_index -> Chat tool index/已发送参数长度
   const textLengths = new Map(); // output_index:content_index -> 已发送字符数
+  const reasoningLengths = new Map(); // output_index:s/c+index -> 已发送字符数（summary 与 content 分开编号防碰撞）
+
+  // 思考增量映射为 DeepSeek 风格 reasoning_content；done 全量按已发长度切片保证幂等。
+  function reasoningDelta(event, controller, full = false) {
+    const kind = event.summary_index != null ? 's' + event.summary_index : 'c' + (event.content_index ?? 0);
+    const key = (event.output_index ?? 0) + ':' + kind;
+    const length = reasoningLengths.get(key) || 0;
+    const value = full ? String(event.text || '').slice(length) : String(event.delta || '');
+    if (value) { start(controller); chunk(controller, { reasoning_content: value }); }
+    reasoningLengths.set(key, length + value.length);
+  }
 
   function chunk(controller, delta, finish = null, usage) {
     const payload = { id: response.id || 'chatcmpl-responses', object: 'chat.completion.chunk', created: response.created_at || 0,
@@ -180,6 +202,15 @@ export function streamResponsesToChat(readable, model = '') {
         if (part.type === 'output_text') textDelta({ output_index: index, content_index: contentIndex, text: part.text }, controller, true);
       }
     }
+    if (item.type === 'reasoning') {
+      // 上游不发思考增量事件时，done 的输出项兜底补发全量（按已发长度切片，幂等）
+      (item.summary || []).forEach((part, summaryIndex) => {
+        if (part.type === 'summary_text') reasoningDelta({ output_index: index, summary_index: summaryIndex, text: part.text }, controller, true);
+      });
+      (item.content || []).forEach((part, contentIndex) => {
+        if (part.type === 'reasoning_text') reasoningDelta({ output_index: index, content_index: contentIndex, text: part.text }, controller, true);
+      });
+    }
   }
   function handle(event, controller) {
     if (failed || terminal) return;
@@ -189,6 +220,8 @@ export function streamResponsesToChat(readable, model = '') {
       response = { ...response, ...event.response }; start(controller);
     } else if (type === 'response.output_text.delta') textDelta(event, controller);
     else if (type === 'response.output_text.done') textDelta(event, controller, true);
+    else if (type === 'response.reasoning_summary_text.delta' || type === 'response.reasoning_text.delta') reasoningDelta(event, controller);
+    else if (type === 'response.reasoning_summary_text.done' || type === 'response.reasoning_text.done') reasoningDelta(event, controller, true);
     else if (type === 'response.output_item.added' && event.item?.type === 'function_call') tool(event, controller);
     else if (type === 'response.function_call_arguments.delta') tool(event, controller);
     else if (type === 'response.function_call_arguments.done') tool({ ...event, item: { arguments: event.arguments } }, controller, true);

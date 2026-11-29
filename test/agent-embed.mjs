@@ -3,6 +3,10 @@
 // 链路故障转移、全链失败报错、空配置报错。
 // 运行：node test/agent-embed.mjs
 
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { createSession } from '../src/agent/lib/auth.js';
 import { buildFetchChat } from '../src/agent/lib/fetchchat.js';
 import { pendingUsageEvents } from '../src/lib/usage.js';
 import { invalidateCaches } from '../src/lib/config.js';
@@ -120,6 +124,26 @@ console.log('\n[1] 工具调用往返 + 别名映射');
   ok('流式开关打开', upstreamCalls[0].body.stream === true);
 }
 
+console.log('\n[模型切换] 已保存别名优先于网关默认模型，路由策略不变');
+{
+  const config = configWith(
+    [model('switch-default', 'switch-provider', 'default-alias', 'default-upstream'),
+      model('switch-picked', 'switch-provider', 'picked-alias', 'picked-upstream')],
+    [provider('switch-provider', 'http://upstream.test/v1')]
+  );
+  const env = envWith(config);
+  const success = () => sseResponse(['data: ' + JSON.stringify(chunk({ content: '已切换' })), 'data: [DONE]']);
+  mockUpstream(success);
+  await buildFetchChat(env, { ...SETTINGS, model: 'picked-alias' })({ messages: [{ role: 'user', content: '使用选中模型' }] });
+  ok('选择非默认别名后实际请求对应上游模型', upstreamCalls.length === 1 && upstreamCalls[0].body.model === 'picked-upstream');
+  mockUpstream(success);
+  await buildFetchChat(env, { ...SETTINGS, model: 'auto' })({ messages: [{ role: 'user', content: '跟随默认链' }] });
+  ok('切回 auto 后实际请求网关默认模型', upstreamCalls.length === 1 && upstreamCalls[0].body.model === 'default-upstream');
+  mockUpstream((_url, init) => JSON.parse(init.body).model === 'picked-upstream' ? new Response('临时失败', { status: 500 }) : success());
+  await buildFetchChat(env, { ...SETTINGS, model: 'picked-alias' })({ messages: [{ role: 'user', content: '保留故障转移' }] });
+  ok('选中模型失败仍遵循网关故障转移策略', upstreamCalls.map((call) => call.body.model).join(',') === 'picked-upstream,default-upstream');
+}
+
 console.log('\n[2] 内容 + usage 记账（虚拟密钥「内置 Agent」）');
 {
   const before = pendingUsageEvents();
@@ -193,7 +217,152 @@ console.log('\n[5] 内嵌 Agent 继承网关客户端指纹');
   mockUpstream(() => sseResponse(['data: ' + JSON.stringify(chunk({ content: 'fingerprint' })), 'data: [DONE]']));
   const parsed = await buildFetchChat(envWith(config), SETTINGS)({ messages: [{ role: 'user', content: 'ping' }] });
   const headers = upstreamCalls[0].headers;
-  ok('内嵌 runChain → forwardOnce 带 Codex 档案', parsed.content === 'fingerprint' && headers.get('user-agent') === 'codex_cli_rs/0.160.0 (Linux; x64)' && headers.get('originator') === 'codex_cli_rs' && headers.get('version') === '0.160.0');
+  ok('内嵌 runChain → forwardOnce 带 Codex 档案', parsed.content === 'fingerprint' && headers.get('user-agent') === 'codex_cli_rs/0.172.0 (Linux; x64)' && headers.get('originator') === 'codex_cli_rs' && headers.get('version') === '0.172.0');
+}
+
+console.log('\n[6] 会话模型持久化：Worker 路由 → DO → 网关');
+{
+  // Node 中仅替换平台基类，运行真实路由、DO、SQLite 语句与模型调用；上游仍用桩。
+  function importWorker(path, platformImport, replacement) {
+    const url = new URL(path, import.meta.url);
+    const source = readFileSync(url, 'utf8').replace(platformImport, replacement)
+      .replace(/from '(\.[^']+)'/g, (_, specifier) => 'from ' + JSON.stringify(new URL(specifier, url).href));
+    return import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
+  }
+  const { AgentSession } = await importWorker('../src/agent/do/session.js', "import { DurableObject } from 'cloudflare:workers';", 'class DurableObject {}');
+  const { handleAgent } = await importWorker('../src/agent/index.js', "import { AgentSession } from './do/session.js';", 'class AgentSession {}');
+  const config = configWith([
+    model('iso-a', 'iso', 'alias-a', 'upstream-a'), model('iso-b', 'iso', 'alias-b', 'upstream-b'),
+    { ...model('iso-off', 'iso', 'disabled', 'disabled'), enabled: false },
+    { ...model('iso-embed', 'iso', 'embed-only', 'embed-only'), kind: 'embedding' },
+  ], [provider('iso', 'https://upstream.test/v1')]);
+  config.settings.trackUsage = false;
+  const env = { ...envWith(config), admin_password: 'session-model-test', SILENCE_ERRORS: '1',
+    WORKSPACE: { async list() { return { objects: [], truncated: false }; } } };
+  const db = new DatabaseSync(':memory:');
+  for (const file of ['0001_init.sql', '0002_settings.sql']) db.exec(readFileSync(new URL('../migrations/' + file, import.meta.url), 'utf8'));
+  db.exec("INSERT INTO settings (k,v) VALUES ('model','alias-a'); INSERT INTO sessions (id,created_at,updated_at) VALUES ('A',0,0),('B',0,0),('C',0,0),('D',0,0);");
+  let pauseSettings = null, settingsReadFailed = false;
+  env.DB = { prepare(sql) {
+    const stmt = db.prepare(sql);
+    const execute = (args) => ({
+      first: async () => stmt.get(...args) || null,
+      all: async () => {
+        const results = stmt.all(...args);
+        if (sql === 'SELECT k, v FROM settings') {
+          if (settingsReadFailed) throw new Error('暂时无法读取设置');
+          if (pauseSettings) await pauseSettings();
+        }
+        return { results };
+      },
+      run: async () => stmt.run(...args),
+    });
+    return { ...execute([]), bind: (...args) => execute(args) };
+  } };
+  const sessions = new Map();
+  const states = new Map();
+  for (const id of ['A', 'B', 'C', 'D']) {
+    const sqlite = new DatabaseSync(':memory:'), values = new Map(), broadcasts = [];
+    let onEvent = () => {};
+    const ws = { send(raw) { const event = JSON.parse(raw); broadcasts.push(event); onEvent(event); } };
+    const state = { id: { name: id }, getWebSockets: () => [ws], storage: {
+      sql: { exec(sql, ...args) { const stmt = sqlite.prepare(sql); if (stmt.columns().length) { const rows = stmt.all(...args); return { toArray: () => rows }; } stmt.run(...args); return { toArray: () => [] }; } },
+      get: async (k) => values.get(k), put: async (k, v) => values.set(k, structuredClone(v)),
+      setAlarm: async () => {}, deleteAlarm: async () => {},
+      deleteAll: async () => { sqlite.exec('DELETE FROM session_config; DELETE FROM messages; DELETE FROM tasks;'); values.clear(); },
+    } };
+    const stateData = { state, sqlite, ws, broadcasts, waitForTurn: () => new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error('WS turn timed out')), 3000);
+      onEvent = (event) => { if (event.type === 'turn_done') { clearTimeout(timeout); onEvent = () => {}; resolve(event); } };
+    }) };
+    sessions.set(id, new AgentSession(state, env));
+    states.set(id, stateData);
+  }
+  env.SESSIONS = { idFromName: (id) => id, get: (id) => ({ fetch: (url, init) => sessions.get(id).fetch(new Request(url, init)) }) };
+  const cookie = 'agent_session=' + await createSession(env);
+  async function request(path, method = 'GET', body, authed = true) {
+    return handleAgent(new Request('https://agent.test/agent/api/sessions/' + path, {
+      headers: authed ? { cookie } : {}, method, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    }), env, {}, { basePath: '/agent', embedded: true });
+  }
+  async function read(id) {
+    const r = await request(id + '/config');
+    assert.equal(r.status, 200); assert.equal(r.headers.get('cache-control'), 'no-store');
+    return (await r.json()).config;
+  }
+  async function write(id, name) {
+    const r = await request(id + '/config', 'PATCH', { model: name });
+    assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+    return (await r.json()).config;
+  }
+  assert.equal((await request('A/config', 'GET', undefined, false)).status, 401);
+  assert.equal((await request('missing/config')).status, 404);
+  assert.deepEqual(await read('A'), { model: 'alias-a', revision: 1 });
+  assert.deepEqual(await read('B'), { model: 'alias-a', revision: 1 });
+  for (const invalid of ['disabled', 'embed-only', 'unknown', '', 123]) {
+    assert.equal((await request('A/config', 'PATCH', { model: invalid })).status, 400);
+  }
+  const picked = await write('A', 'alias-b');
+  assert.deepEqual(picked, { model: 'alias-b', revision: 2 });
+  assert.deepEqual(states.get('A').broadcasts.at(-1), { type: 'session_config', config: picked });
+  assert.equal(states.get('B').broadcasts.length, 0);
+  assert.equal(db.prepare("SELECT v FROM settings WHERE k='model'").get().v, 'alias-a');
+  db.exec("UPDATE settings SET v='alias-b' WHERE k='model'");
+  sessions.set('A', new AgentSession(states.get('A').state, env));
+  assert.deepEqual(await read('A'), picked);
+  assert.equal((await read('B')).model, 'alias-a');
+  settingsReadFailed = true;
+  assert.equal((await request('C/config')).status, 500);
+  settingsReadFailed = false;
+  assert.equal((await read('C')).model, 'alias-b', 'a transient settings failure must not pin auto');
+  console.log('  ✓ 认证、模型校验、隔离、跨实例持久化和既有会话默认值固定');
+
+  const success = () => sseResponse(['data: ' + JSON.stringify(chunk({ content: '会话模型正确' }, 'stop')), 'data: [DONE]']);
+  mockUpstream(success);
+  const rest = await request('A/message', 'POST', { text: 'REST 使用 A 的模型' });
+  assert.equal((await rest.json()).ok, true);
+  const wsDone = states.get('B').waitForTurn();
+  await sessions.get('B').webSocketMessage(states.get('B').ws, JSON.stringify({ type: 'user_message', text: 'WS 使用 B 的模型' }));
+  assert.equal((await wsDone).ok, true);
+  const aSql = states.get('A').sqlite;
+  aSql.prepare('INSERT INTO tasks (id,instruction,due_at,created_at) VALUES (?,?,?,?)').run('alarm', '按 A 的配置执行', Date.now() - 1000, Date.now());
+  await sessions.get('A').alarm();
+  assert.equal(aSql.prepare("SELECT status FROM tasks WHERE id='alarm'").get().status, 2);
+  assert.deepEqual(upstreamCalls.map((r) => r.body.model), ['upstream-b', 'upstream-a', 'upstream-b']);
+  assert.equal((await write('A', 'auto')).model, 'auto');
+  assert.equal((await (await request('A/message', 'POST', { text: '自动走网关默认链' })).json()).ok, true);
+  assert.equal(upstreamCalls.at(-1).body.model, 'upstream-a');
+  console.log('  ✓ REST、WebSocket、定时任务实际请求各自模型；auto 走网关默认链');
+
+  // PATCH 在正在运行的一轮期间不能改变模型。
+  let reached, release;
+  const started = new Promise((r) => { reached = r; });
+  const reporting = new Promise((r) => { release = r; });
+  mockUpstream(async () => { reached(); await reporting; return success(); });
+  const inFlight = request('B/message', 'POST', { text: '运行期间尝试切换' });
+  await Promise.race([started, inFlight.then(() => assert.fail('REST turn ended before reaching the mock upstream'))]);
+  try { assert.equal((await request('B/config', 'PATCH', { model: 'alias-b' })).status, 409); }
+  finally { release(); }
+  assert.equal((await (await inFlight).json()).ok, true);
+  assert.equal((await read('B')).model, 'alias-a');
+  assert.equal(upstreamCalls[0].body.model, 'upstream-a');
+
+  let unblock, settingsReached;
+  const blocked = new Promise((r) => { unblock = r; });
+  const settingsStarted = new Promise((r) => { settingsReached = r; });
+  pauseSettings = () => { settingsReached(); return blocked; };
+  const initializing = read('D');
+  await Promise.race([settingsStarted, initializing.then(() => assert.fail('initialization did not wait for settings'))]);
+  let explicit;
+  try { explicit = await write('D', 'alias-a'); }
+  finally { pauseSettings = null; unblock(); }
+  assert.deepEqual(await initializing, explicit, 'lazy init must not replace concurrent explicit selection');
+  assert.equal((await request('A', 'DELETE')).status, 200);
+  assert.equal((await request('A/config')).status, 404);
+  assert.equal(aSql.prepare('SELECT COUNT(*) AS n FROM session_config').get().n, 0);
+  console.log('  ✓ 忙时拒绝、初始化不覆盖显式选择、删除会话同时清除配置');
+  for (const { sqlite } of states.values()) sqlite.close();
+  db.close();
 }
 
 globalThis.fetch = realFetch;

@@ -24,6 +24,7 @@ export async function consumeOpenAIStream(readable, handlers) {
   let finishReason = '';
   let usage = null;
   let error = '';
+  let interrupted = false;
   const toolAcc = new Map(); // openai tool index -> { id, name, arguments }
   let order = []; // 保持出现顺序
 
@@ -33,7 +34,9 @@ export async function consumeOpenAIStream(readable, handlers) {
     try {
       json = JSON.parse(payload);
     } catch {
-      return; // 不完整的块，跳过
+      error = '上游 SSE 含不合法 JSON。';
+      interrupted = true;
+      return;
     }
     if (json.error && !Array.isArray(json.choices)) {
       const e = json.error;
@@ -93,6 +96,7 @@ export async function consumeOpenAIStream(readable, handlers) {
   }
 
   const reader = readable.getReader();
+  try {
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
@@ -121,6 +125,16 @@ export async function consumeOpenAIStream(readable, handlers) {
     if (t.startsWith('data:')) handleData(t.slice(5).trim());
   }
 
+  } catch (err) {
+    interrupted = true;
+    error = '流式响应中断：' + String((err && err.message) || err);
+    reader.cancel().catch(() => {});
+  } finally {
+    reader.releaseLock();
+  }
+  // 缺 finish_reason（包括静默 EOF）也不是完整模型输出；保留正文，丢弃调用。
+  const complete = !interrupted && !error && Boolean(finishReason) && finishReason !== 'length' && finishReason !== 'content_filter';
+  if (!complete && !error) error = '模型流未完整结束（' + (finishReason || '意外 EOF') + '）。';
   const toolCalls = order
     .sort((a, b) => a - b)
     .map((idx, i) => {
@@ -133,5 +147,5 @@ export async function consumeOpenAIStream(readable, handlers) {
     })
     .filter((tc) => tc.function.name);
 
-  return { content, reasoning, toolCalls, finishReason, usage, error };
+  return { content, reasoning, toolCalls: complete ? toolCalls : [], finishReason, usage, error, complete, interrupted: !complete };
 }

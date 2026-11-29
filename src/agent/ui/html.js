@@ -14,7 +14,7 @@ export function renderAppPage(opts = {}) {
   return (
     '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n' +
     '<meta charset="utf-8">\n' +
-    '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">\n' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">\n' +
     '<meta name="robots" content="noindex,nofollow">\n' +
     '<meta name="color-scheme" content="light dark">\n' +
     '<title>Agent Workspace</title>\n' +

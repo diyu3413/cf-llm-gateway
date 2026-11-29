@@ -1,12 +1,35 @@
 name: CI
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      agent_revision:
+        description: '可选：明确指定 cf-agent-web commit SHA/tag 以检查跨仓镜像'
+        required: false
+        default: ''
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: '22' }
+        with: { node-version: '24' }
       - run: npm test
       - name: 检查 dist/_worker.js 是否与源码同步
-        run: git diff --exit-code dist/_worker.js
+        run: git diff --exit-code dist/_worker.js dist/_worker.zip
+      - name: 获取明确版本的 Agent 源码（仅手动检查）
+        if: github.event_name == 'workflow_dispatch' && inputs.agent_revision != ''
+        uses: actions/checkout@v4
+        with:
+          repository: diyu3413/cf-agent-web
+          ref: ${{ inputs.agent_revision }}
+          path: .agent-source
+          persist-credentials: false
+      - name: 检查跨仓 Agent 镜像与迁移
+        if: github.event_name == 'workflow_dispatch' && inputs.agent_revision != ''
+        run: |
+          cp -R .agent-source "$RUNNER_TEMP/agent-source"
+          node scripts/sync-agent.mjs "$RUNNER_TEMP/agent-source" --check

@@ -2,7 +2,7 @@
 //
 // 每一轮：把完整对话历史发给网关 → 文本增量边收边推给前端 → 若模型要调工具，
 // 逐个执行并把结果喂回去 → 直到模型给出不含工具调用的最终回答，或触及单轮
-// 工具次数上限（免费版每次 Worker 调用最多 50 个子请求，模型调用是这里唯一的
+// 实际工具次数上限（所有外部请求另由共享 budget 计数，模型调用是这里的
 // 子请求大头，上限就是防打爆的）。
 //
 // 本模块不碰 R2/D1/DO —— 执行工具靠注入的 execTool，发消息靠注入的 fetchChat，
@@ -23,6 +23,15 @@ export function chatTools() {
  * 消息的配对完整（OpenAI 协议不允许 tool 消息脱离它的 tool_calls 前驱单独存在）。
  * system 提示不在 history 里（每轮由 prompts.js 现拼），不用管。
  */
+export function contextCharBudget(contextWindow, maxHistoryChars = 96_000) {
+  const hardCap = Math.max(1, Math.floor(Number(maxHistoryChars) || 96_000));
+  const window = Number(contextWindow);
+  if (!Number.isSafeInteger(window) || window <= 0) return hardCap;
+  // Character-based safety proxy, not a tokenizer. Reserve 20% for prompt/tools/output,
+  // and keep the existing operator-configured character ceiling as a second cap.
+  return Math.max(1, Math.min(hardCap, Math.floor(window * 0.8)));
+}
+
 export function trimHistory(history, budget) {
   const size = (m) => String(m.content || '').length + JSON.stringify(m.tool_calls || '').length;
   let total = 0;
@@ -49,6 +58,7 @@ export function trimHistory(history, budget) {
 export function toolBrief(name, args, result) {
   if (!result) return '';
   if (result.ok === false) return truncate(result.error || '执行失败');
+  if (result.degraded) return truncate(result.warning || '正文操作完成，索引待修复');
   switch (name) {
     case 'workspace_list':
       return (result.count || 0) + ' 个文件' + (result.truncated ? '（还有更多）' : '');
@@ -88,8 +98,25 @@ function truncate(s, n = 80) {
  * @param opts.onAppend  每追加一条消息时的持久化回调（DO 存 SQLite 用）
  * @returns {{ok, usage, iterations, filesTouched, error?}}
  */
+export function createSubrequestBudget(limit = 32) {
+  return {
+    remaining: Math.max(0, Math.min(32, Math.floor(Number(limit) || 0))),
+    consume() {
+      if (this.remaining <= 0) {
+        const err = new Error('本轮外部子请求预算已用完，已停止继续调用。');
+        err.code = 'subrequest_budget_exhausted';
+        throw err;
+      }
+      this.remaining--;
+    },
+  };
+}
+
+const SIDE_EFFECT_TOOLS = new Set(['workspace_write', 'workspace_edit', 'workspace_delete', 'schedule_task', 'web_search', 'web_fetch']);
+
 export async function runAgentTurn(opts) {
-  const { history, userText, emit, execTool, fetchChat, onAppend, maxToolCalls = 12, maxHistoryChars = 96_000, systemPrompt = '', fileOverview = '', web = null, tools = null } = opts;
+  const { history, userText, emit, execTool, fetchChat, onAppend, maxToolCalls = 12, maxHistoryChars = 96_000, contextWindow = 0, systemPrompt = '', fileOverview = '', web = null, tools = null } = opts;
+  const contextBudget = contextCharBudget(contextWindow, maxHistoryChars);
 
   const push = (msg) => {
     history.push(msg);
@@ -97,47 +124,53 @@ export async function runAgentTurn(opts) {
   };
 
   push({ role: 'user', content: userText });
-  const trimmed = trimHistory(history, maxHistoryChars);
+  const trimmed = trimHistory(history, contextBudget);
   if (trimmed !== history) {
     history.length = 0;
     history.push(...trimmed);
-    if (emit) emit({ type: 'notice', text: '会话太长，已丢弃最早的几段对话。' });
+    if (emit) emit({ type: 'notice', text: '上下文超过当前模型预算，已丢弃最早的几段对话。' });
   }
 
   const messages = () => [{ role: 'system', content: buildSystemPrompt({ systemPrompt, fileOverview, web }) }].concat(history);
   // 工具集由调用方注入（DO 会按设置拼上联网工具）；不传就是纯工作区工具
   const toolset = tools && tools.length ? tools : chatTools();
   const filesTouched = new Set();
+  const budget = opts.budget || createSubrequestBudget();
+  const signal = opts.signal;
+  let sideEffectsStarted = false, toolFailed = false;
+  const failure = (message, retryable = false, reason = 'turn_failed') => {
+    if (emit) emit({ type: 'error', message });
+    return { ok: false, error: message, reason, retryable: retryable && !sideEffectsStarted, sideEffectsStarted, iterations, toolCallsUsed, filesTouched: [...filesTouched], usage, usageTotal };
+  };
+  let toolCallsUsed = 0;
+  const toolLimit = Math.max(0, Math.floor(Number(maxToolCalls) || 0));
   let iterations = 0;
   let usage = null; // 最后一次模型调用的 usage（保留给旧行为）
   const usageTotal = { prompt: 0, completion: 0, cached: 0 }; // 整轮所有模型调用累计
 
   for (;;) {
     iterations += 1;
-    const allowTools = iterations <= maxToolCalls;
+    const allowTools = toolCallsUsed < toolLimit;
     if (!allowTools && emit) emit({ type: 'notice', text: '已达单轮工具调用上限（' + maxToolCalls + ' 次），不再执行工具，直接总结。' });
 
-    let res;
+    if (signal && signal.aborted) return failure('已停止。', false, 'stopped');
+    let res, streamedContent = '', streamedReasoning = '';
     try {
       res = await fetchChat({
+        signal,
+        budget,
         messages: messages(),
         tools: allowTools ? toolset : undefined,
-        onDelta: (t) => emit && emit({ type: 'delta', text: t }),
-        // 推理模型的思考过程：显示用，不入库也不回传给上游
-        onReasoning: (t) => emit && emit({ type: 'reasoning', text: t }),
+        onDelta: (t) => { streamedContent += t; if (emit) emit({ type: 'delta', text: t }); },
+        onReasoning: (t) => { streamedReasoning += t; if (emit) emit({ type: 'reasoning', text: t }); },
       });
     } catch (err) {
       const msg = String((err && err.message) || err);
-      if (emit) emit({ type: 'error', message: msg });
-      return { ok: false, error: msg, iterations, filesTouched: [...filesTouched], usage, usageTotal };
+      if (streamedContent || streamedReasoning) push({ role: 'assistant', content: streamedContent, reasoning: streamedReasoning });
+      const stopped = signal && signal.aborted;
+      return failure(msg, !stopped && err.retryable === true, stopped ? 'stopped' : err.code || 'model_error');
     }
 
-    if (res.error && !res.content && !res.toolCalls.length) {
-      // 流里报了错且没产出任何内容：这轮作废
-      const msg = '模型流返回错误：' + res.error;
-      if (emit) emit({ type: 'error', message: msg });
-      return { ok: false, error: msg, iterations, filesTouched: [...filesTouched], usage, usageTotal };
-    }
     if (res.usage) {
       usage = res.usage;
       usageTotal.prompt += res.usage.prompt || 0;
@@ -145,7 +178,19 @@ export async function runAgentTurn(opts) {
       usageTotal.cached += res.usage.cached || 0;
     }
 
-    if (res.toolCalls.length && allowTools) {
+    const calls = Array.isArray(res.toolCalls) ? res.toolCalls : [];
+    const invalidCalls = calls.some((call) => {
+      try {
+        const args = JSON.parse(call.function.arguments);
+        return !call.id || !call.function.name || !args || typeof args !== 'object' || Array.isArray(args);
+      } catch { return true; }
+    });
+    if (res.error || res.interrupted || res.complete === false || invalidCalls || (signal && signal.aborted)) {
+      if (res.content || res.reasoning) push({ role: 'assistant', content: res.content || '', reasoning: res.reasoning || '' });
+      return failure('模型输出未完整结束，未执行本次工具调用：' + (res.error || '已中断或参数不完整'), res.retryable === true, 'incomplete_model_output');
+    }
+
+    if (calls.length && allowTools) {
       // reasoning 随 assistant 消息持久化：刷新/切页回来还能展开回看
       if (res.content) push({ role: 'assistant', content: res.content, tool_calls: res.toolCalls, reasoning: res.reasoning || '' });
       else push({ role: 'assistant', content: '', tool_calls: res.toolCalls, reasoning: res.reasoning || '' });
@@ -162,28 +207,35 @@ export async function runAgentTurn(opts) {
         const startedAt = Date.now();
 
         let result;
-        if (!args) {
-          result = { ok: false, error: '工具参数不是合法 JSON。' };
-        } else if (name === 'schedule_task') {
-          result = await execTool(name, args);
-        } else {
-          result = await execTool(name, args);
-          if (result && result.ok) {
-            const touched =
-              result.path || (Array.isArray(result.deleted) ? result.deleted : null);
-            if (touched) for (const p of [].concat(touched)) filesTouched.add(p);
+        try {
+          if (toolFailed) result = { ok: false, skipped: true, error: '前序工具失败，后续操作未执行。' };
+          else if (toolCallsUsed >= toolLimit) result = { ok: false, skipped: true, error: '已达本轮实际工具调用上限，未执行。' };
+          else if (!args) result = { ok: false, error: '工具参数不是合法 JSON。' };
+          else if (signal && signal.aborted) result = { ok: false, error: '已停止，未执行工具。' };
+          else {
+            toolCallsUsed++;
+            if (name === 'web_search' || name === 'web_fetch') budget.consume();
+            if (SIDE_EFFECT_TOOLS.has(name)) sideEffectsStarted = true;
+            result = await execTool(name, args);
           }
+        } catch (err) {
+          result = { ok: false, error: '工具执行失败（可能已部分提交，不自动重试）：' + String((err && err.message) || err) };
         }
+        if (!result || result.ok === false || result.degraded) toolFailed = true;
+        const touched = result && (result.path || result.deleted);
+        if (touched) for (const p of [].concat(touched)) filesTouched.add(p);
         // ms 让前端在工具卡片上标出「做了这件事，花了多久」，行动可查证
         if (emit) emit({ type: 'tool_end', name, ok: Boolean(result && result.ok), brief: toolBrief(name, args, result), ms: Date.now() - startedAt });
         push({ role: 'tool', tool_call_id: call.id, content: toolResultText(result || { ok: false, error: '工具没有返回结果。' }) });
       }
+      if (toolFailed) return failure('工具失败或存储降级，已停止本轮，避免模型盲目重试副作用操作。', false, 'tool_failed');
       continue; // 带着工具结果再问一轮
     }
 
     // 没有工具调用：这就是最终回答
     push({ role: 'assistant', content: res.content || '', reasoning: res.reasoning || '' });
-    return { ok: true, usage, usageTotal, iterations, filesTouched: [...filesTouched] };
+    if (toolFailed) return failure('本轮存在工具失败或存储降级，请查看工具结果；未自动重试。', false, 'tool_failed');
+    return { ok: true, usage, usageTotal, iterations, toolCallsUsed, filesTouched: [...filesTouched], sideEffectsStarted, retryable: false };
   }
 }
 

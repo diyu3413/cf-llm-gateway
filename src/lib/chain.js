@@ -4,7 +4,7 @@
 //
 // 实现要点：不做"先探活再调用"那种两段式 —— 那会让每个模型消耗两个子请求。
 // 直接发真实请求，收到非 2xx 或网络异常就顺延到下一个，这本身就是最准确的连通性判定。
-// 失败的模型进内存冷却表，冷却期内直接跳过，连子请求都不发。
+// 聊天冷却中的模型排在队尾；embedding 固定一个候选，不按健康状态换模型。
 
 const cooldown = new Map(); // modelId -> { until, status, message }
 
@@ -70,23 +70,47 @@ export function findModelByName(config, name) {
 
 const AUTO_NAMES = new Set(['', 'auto', 'default', 'gateway', 'gw', 'any']);
 
+function buildEmbeddingCandidates(config, requestedModel) {
+  const reject = (selectionError, incompatibleModel = false) => ({ list: [], matched: null, selectionError, incompatibleModel });
+  if (requestedModel != null && typeof requestedModel !== 'string') return reject('invalid_embedding_model');
+  const asked = normalizeName(requestedModel);
+  if (AUTO_NAMES.has(asked)) {
+    const models = config.models.filter((m) => m.kind === 'embedding');
+    // Keep a configured embedding default pinned, even if it was disabled.
+    const selected = models.find((m) => m.id === config.defaultModel) || models.find((m) => m.enabled !== false);
+    return { list: selected ? [selected] : [], matched: null };
+  }
+
+  // Resolve disabled models too so a disabled alias cannot accidentally resolve
+  // to another provider's upstream model name. Preserve name priority, not ties.
+  for (const field of ['alias', 'model', 'id']) {
+    const matches = config.models.filter((m) => normalizeName(m[field]) === asked);
+    if (!matches.length) continue;
+    if (matches.length > 1) return reject('ambiguous_embedding_model');
+    const [matched] = matches;
+    if (matched.kind !== 'embedding') return reject('incompatible_model', true);
+    return { list: [matched], matched };
+  }
+  return reject('embedding_model_not_found');
+}
+
 /**
  * 生成本次请求要依次尝试的模型队列。
- * 规则：
+ * Embeddings 只选一个模型，避免两个请求落到不同向量空间。以下规则仅用于聊天链：
  *  - 客户端点名了某个模型 -> 该模型排第一，其余按配置顺序跟在后面（严格模式下只留它）。
  *  - 没点名 / 点了不存在的名字 -> 默认模型排第一，其余按配置顺序。
  *  - 冷却中的模型排到最后（而不是直接删掉），避免全部冷却时无路可走。
  */
 export function buildCandidates(config, requestedModel, opts = {}) {
-  const wantEmbedding = Boolean(opts.embedding);
-  const enabled = config.models.filter(
-    (m) => m.enabled !== false && (wantEmbedding ? m.kind === 'embedding' : m.kind !== 'embedding')
-  );
-  if (!enabled.length) return { list: [], matched: null, unknownModel: false };
+  if (opts.embedding) return buildEmbeddingCandidates(config, requestedModel);
+  const enabled = config.models.filter((m) => m.enabled !== false && (!m.kind || m.kind === 'chat'));
 
   const asked = normalizeName(requestedModel);
   const isAuto = AUTO_NAMES.has(asked);
-  const matched = isAuto ? null : findModelByName(config, requestedModel);
+  const named = isAuto ? null : findModelByName(config, requestedModel);
+  const incompatibleModel = Boolean(named && !enabled.some((m) => m.id === named.id));
+  if (incompatibleModel) return { list: [], matched: null, incompatibleModel: true, unknownModel: false };
+  const matched = named;
   const unknownModel = !isAuto && !matched;
 
   let head = null;
@@ -106,7 +130,7 @@ export function buildCandidates(config, requestedModel, opts = {}) {
   const list = hot.concat(cold);
 
   const max = Math.min(20, Math.max(1, Math.floor(Number(config.settings.maxAttempts) || 6)));
-  return { list: list.slice(0, max), matched, unknownModel, total: ordered.length };
+  return { list: opts.inspectCapabilities ? list : list.slice(0, max), attemptLimit: max, matched, unknownModel, total: ordered.length };
 }
 
 export function providerOf(config, model) {

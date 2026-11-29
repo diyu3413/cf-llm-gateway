@@ -1,50 +1,34 @@
 // 对外的 OpenAI 兼容接口。
 // 客户端把 base_url 指到 https://你的域名/v1 就能直接用。
 
-import { jsonResponse, apiError, preflight, readJsonBody } from '../lib/http.js';
+import { jsonResponse, apiError, readPublicJsonObject } from '../lib/http.js';
 import { verifyGatewayKey, checkKeyRate } from '../lib/auth.js';
 import { loadConfig, loadKeys } from '../lib/config.js';
 import { proxyOpenAI, buildModelList } from '../lib/proxy.js';
+import { handleImageRequest } from '../lib/image-generation.js';
+import { readImageEditForm } from '../lib/image-edits.js';
+import { readTranscriptionForm, handleTranscription } from '../lib/audio-transcription.js';
 import { randomToken } from '../lib/crypto.js';
 import { recordUsage, maybeFlushUsage } from '../lib/usage.js';
 
-const CHAT_PATHS = new Set(['/v1/chat/completions', '/chat/completions']);
-const COMPLETION_PATHS = new Set(['/v1/completions', '/completions']);
-const EMBEDDING_PATHS = new Set(['/v1/embeddings', '/embeddings']);
-const MODEL_PATHS = new Set(['/v1/models', '/models']);
-
-export function isOpenAiPath(pathname) {
-  return (
-    CHAT_PATHS.has(pathname) ||
-    COMPLETION_PATHS.has(pathname) ||
-    EMBEDDING_PATHS.has(pathname) ||
-    MODEL_PATHS.has(pathname) ||
-    pathname.startsWith('/v1/models/')
-  );
-}
-
-export async function handleOpenAI(request, env, ctx, url) {
-  const pathname = url.pathname;
-  if (request.method === 'OPTIONS') return preflight();
-
+export async function handleOpenAI(request, env, ctx, endpoint, pathname, traffic) {
   const config = await loadConfig(env);
   // 顺手看一眼要不要把内存里的用量批量落一次 KV（有间隔限制，不会每次都写）
   maybeFlushUsage(env, ctx, config.settings);
 
   // ---- 模型列表 ----
-  if (MODEL_PATHS.has(pathname) || pathname.startsWith('/v1/models/')) {
-    if (request.method !== 'GET') return apiError(405, '该接口只接受 GET。');
+  if (endpoint.task === 'local') {
     if (!config.settings.allowAnonymousModels) {
       const auth = await verifyGatewayKey(request, env);
       if (!auth.ok) return unauthorized(auth.reason);
       if (config.settings.trackUsage !== false) {
-        recordUsage({ keyId: auth.key.id, name: auth.key.name, endpoint: 'models' });
+        recordUsage({ keyId: auth.key.id, name: auth.key.name, endpoint: 'models' }, env, ctx, config.settings);
       }
     }
     const list = buildModelList(config, { includeOwner: config.settings.exposeProviderInList !== false });
 
     // 单个模型详情：GET /v1/models/{id}
-    if (pathname.startsWith('/v1/models/')) {
+    if (endpoint.id === 'model') {
       const id = decodeURIComponent(pathname.slice('/v1/models/'.length));
       const hit = list.data.find((m) => m.id === id);
       if (!hit) return apiError(404, '没有这个模型：' + id, 'invalid_request_error', 'model_not_found');
@@ -55,14 +39,6 @@ export async function handleOpenAI(request, env, ctx, url) {
   }
 
   // ---- 推理类接口 ----
-  const isChat = CHAT_PATHS.has(pathname);
-  const isCompletion = COMPLETION_PATHS.has(pathname);
-  const isEmbedding = EMBEDDING_PATHS.has(pathname);
-  if (!isChat && !isCompletion && !isEmbedding) {
-    return apiError(404, '未实现的接口：' + pathname, 'invalid_request_error', 'not_found');
-  }
-  if (request.method !== 'POST') return apiError(405, '该接口只接受 POST。');
-
   const keys = await loadKeys(env);
   if (!keys.length) {
     return apiError(
@@ -82,24 +58,39 @@ export async function handleOpenAI(request, env, ctx, url) {
     );
   }
 
-  let body;
-  try {
-    body = await readJsonBody(request);
-  } catch (err) {
-    return apiError(400, err.message || '请求体解析失败。');
+  if (endpoint.task === 'transcription') {
+    const input = await readTranscriptionForm(request, endpoint.bodyLimitBytes);
+    return handleTranscription({ input, config, env, ctx, signal: request.signal, traffic, path: endpoint.upstreamPath,
+      requestId: 'gw_' + randomToken(16), auth: { id: auth.key.id, name: auth.key.name } });
   }
-  if (isChat && !Array.isArray(body.messages)) {
-    return apiError(400, 'messages 字段缺失或不是数组。');
+  if (endpoint.task === 'image') {
+    const image = endpoint.id === 'image_edits' ? await readImageEditForm(request, endpoint.bodyLimitBytes)
+      : { body: await readPublicJsonObject(request, endpoint) };
+    return handleImageRequest({ ...image, config, env, ctx, signal: request.signal, traffic, path: endpoint.upstreamPath,
+      requestId: 'gw_' + randomToken(16), auth: { id: auth.key.id, name: auth.key.name } });
+  }
+  const body = await readPublicJsonObject(request, endpoint);
+  if (endpoint.id === 'responses') {
+    if (body.background === true) return apiError(400, '当前网关不提供 Responses 后台任务轮询，请使用同步或流式请求。', 'invalid_request_error', 'unsupported_responses_request');
+    if (body.stream != null && typeof body.stream !== 'boolean') return apiError(400, 'stream 必须是布尔值。', 'invalid_request_error', 'invalid_request_parameter');
+    if (body.input != null && typeof body.input !== 'string' && !Array.isArray(body.input)) return apiError(400, 'input 必须是字符串或数组。', 'invalid_request_error', 'invalid_request_parameter');
+    if (body.input == null && !body.previous_response_id && !body.conversation && !body.prompt) return apiError(400, 'Responses 请求缺少 input。', 'invalid_request_error', 'invalid_request_parameter');
+    if (body.tools != null && !Array.isArray(body.tools)) return apiError(400, 'tools 必须是数组。', 'invalid_request_error', 'invalid_request_parameter');
+  }
+  if (endpoint.id === 'chat' && !Array.isArray(body.messages)) {
+    return apiError(400, 'messages 字段缺失或不是数组。', 'invalid_request_error', 'invalid_request_parameter');
   }
 
-  const path = isChat ? 'chat/completions' : isCompletion ? 'completions' : 'embeddings';
   return proxyOpenAI({
     env,
+    ctx,
     config,
-    path,
+    path: endpoint.upstreamPath,
+    traffic,
     body,
-    embedding: isEmbedding,
-    allowVisionDelegation: isChat,
+    embedding: endpoint.task === 'embedding',
+    allowVisionDelegation: endpoint.id === 'chat',
+    signal: request.signal,
     requestId: 'gw_' + randomToken(16),
     auth: { id: auth.key.id, name: auth.key.name },
   });

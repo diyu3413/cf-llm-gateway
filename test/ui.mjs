@@ -212,7 +212,7 @@ const STATE = {
     persisted: true, tracking: true, flushSeconds: 300, updatedAt: Date.now(), pending: 0,
   },
   disguise: { enabled: true, target: 'https://www.bing.com/', fromDefault: true },
-  stats: { startedAt: Date.now(), requests: 5, success: 4, failed: 1, byModel: {} },
+  stats: { startedAt: Date.now(), requests: 5, success: 4, failed: 1, byModel: {}, traffic: { ingress: 12, http: 7, ai: 2, skipped: 1 } },
   defaults: {},
 };
 
@@ -282,14 +282,20 @@ for (const tab of ['overview', 'providers', 'models', 'keys', 'usage', 'settings
 }
 
 console.log('\n[3] 关键内容');
+ok('概览使用通用协议标题，保留接口地址并移除 Codex 专属说明',
+  ['>OpenAI 协议 · Responses</div>', '>Anthropic 协议 · messages</div>', '/v1/responses</code>', '/v1/messages</code>']
+    .every(text => seen.overview?.includes(text)) && !seen.overview?.includes('Codex：Base URL'));
+ok('概览区分入口、模型链调用、实际 HTTP、Workers AI 和本地跳过',
+  ['网关入口 12', '上游 HTTP 7', 'Workers AI 推理调用 2', '本地跳过候选 1', '模型链调用 5', '不是平台账单'].every(text => seen.overview?.includes(text)));
 ok('提供商页的操作按钮包在 .acts 里（移动端才能整行换行）', (seen.providers || '').includes('<div class="acts">'));
-ok('模型链页也用 .acts', (seen.models || '').includes('<div class="acts">'));
+ok('模型链页也用 .acts', (seen.models || '').includes('<div class="acts model-acts">'));
 ok('密钥页也用 .acts', (seen.keys || '').includes('<div class="acts">'));
 ok('用量页有按密钥的表格', (seen.usage || '').includes('<table class="md">'));
 ok('用量页显示调用次数与 token', (seen.usage || '').includes('调用次数') && (seen.usage || '').includes('输入'));
 ok('用量页有重置按钮', (seen.usage || '').includes('id="resetUsage"'));
 ok('设置页显示伪装域名状态', (seen.settings || '').includes('首页伪装') && (seen.settings || '').includes('www.bing.com'));
 ok('设置页有用量开关', (seen.settings || '').includes('trackUsage'));
+ok('设置页说明 Embeddings 不受聊天链严格路由开关影响', (seen.settings || '').includes('Embeddings 固定一个模型，不受此开关影响'));
 ok('列表项里的 chip 不会被挤成竖排（有 grow 容器兜底）', (seen.providers || '').includes('class="grow"'));
 
 console.log('\n[4] Dialog accessibility, keyboard and lifecycle');
@@ -430,7 +436,7 @@ goTab('keys'); pick('#revealKey').click(); dialog().querySelector('#dlgOk').clic
 goTab('settings'); const pendingSettings = defer(); responders.set('settings/save', () => pendingSettings.promise);
 const setSubmit = pick('#saveSet').click(); goTab('overview'); const overviewPane = pick('#pane');
 pendingSettings.resolve(jsonRes({ ok: true })); await setSubmit; await settle();
-ok('Delayed Settings save cannot replace new tab or announce stale success', pick('#pane') === overviewPane && pick('[aria-selected="true"]').dataset.tab === 'overview' && !snack.classList.contains('on'));
+ok('Delayed Settings save cannot replace new tab or announce stale success', pick('#pane') === overviewPane && pick('[aria-current="page"]').dataset.tab === 'overview' && !snack.classList.contains('on'));
 responders.delete('settings/save');
 
 goTab('providers'); pick('#addProv').click(); dlg = dialog();
@@ -553,6 +559,42 @@ await dlg.querySelector('#dlgOk').click();
 ok('Invalid imported vision setting stays in accessible import dialog', dialog() === dlg && dlg.querySelector('#dlgStatus').textContent.includes('没有视觉能力') && dlg.querySelector('#dlgStatus').classList.contains('error'));
 dlg.dismiss(); responders.delete('import'); STATE.config = initialConfig;
 
+console.log('\n[6b] Media picker eligibility after editing a model');
+const responsesMediaProvider = { ...STATE.config.providers[0], id: 'p-responses-media', protocol: 'responses', name: 'Responses fixture' };
+const editedMedia = { ...STATE.config.models[0], id: 'm-edit-media', providerId: responsesMediaProvider.id, alias: 'Edited picture' };
+const goodImage = { ...editedMedia, id: 'm-valid-image', providerId: STATE.config.providers[0].id, kind: 'image' };
+const stoppedImage = { ...goodImage, id: 'm-stopped-image', enabled: false };
+const stoppedAudio = { ...stoppedImage, id: 'm-stopped-stt', kind: 'transcription' };
+const responsesStt = { ...goodImage, id: 'm-responses-stt', providerId: responsesMediaProvider.id, kind: 'transcription' };
+STATE.config.providers.push(responsesMediaProvider);
+STATE.config.models.push(editedMedia, goodImage, stoppedImage, stoppedAudio, responsesStt);
+responders.set('models/save', ({ body }) => {
+  Object.assign(editedMedia, JSON.parse(body).model);
+  return jsonRes({ ok: true });
+});
+await pick('#reloadBtn').click(); goTab('models');
+pick('[data-edit="m-edit-media"]').click(); dlg = dialog();
+dlg.querySelector('#mKind').value = 'image';
+dlg.querySelector('#mKind').onchange();
+ok('Responses tool model field shows for image type', !dlg.querySelector('#mImageToolField').hidden);
+dlg.querySelector('#mImageToolModel').value = '  picture-tool  ';
+await dlg.querySelector('#dlgOk').click(); await settle();
+goTab('settings');
+const imagePicker = pick('#set-imageModelId');
+const sttPicker = pick('#set-sttModelId');
+ok('Saved media kind and trimmed tool model are present in the model state', editedMedia.kind === 'image' && editedMedia.imageToolModel === 'picture-tool');
+ok('Responses image is selectable but Responses STT is still visibly unavailable',
+  imagePicker.querySelector('option[value="m-edit-media"]')?.disabled === false && imagePicker.querySelector('option[value="m-edit-media"]').textContent.includes('Responses') &&
+  sttPicker.querySelector('option[value="m-responses-stt"]')?.disabled && sttPicker.querySelector('option[value="m-responses-stt"]').textContent.includes('不支持 Responses'));
+ok('Stopped media models stay visible with a reason in their own picker only',
+  imagePicker.querySelector('option[value="m-stopped-image"]')?.textContent.includes('模型已停用') &&
+  sttPicker.querySelector('option[value="m-stopped-stt"]')?.disabled && !sttPicker.querySelector('option[value="m-stopped-image"]'));
+ok('Available media models remain selectable and chat models stay out',
+  imagePicker.querySelector('option[value="m-valid-image"]')?.disabled === false && !imagePicker.querySelector('option[value="m1"]'));
+responders.delete('models/save');
+STATE.config.providers = STATE.config.providers.filter((p) => p.id !== responsesMediaProvider.id);
+STATE.config.models = STATE.config.models.filter((m) => ![editedMedia.id, goodImage.id, stoppedImage.id, stoppedAudio.id, responsesStt.id].includes(m.id));
+
 console.log('\n[7] Upstream client profile string selector and save/readback');
 await pick('#reloadBtn').click(); goTab('settings');
 let profileSelect = pick('#set-upstreamClientProfile');
@@ -578,7 +620,7 @@ responders.delete('settings/save'); STATE.config = initialConfig;
 console.log('\n[8] Provider protocol selector and string roundtrip');
 await pick('#reloadBtn').click(); goTab('providers'); pick('#addProv').click(); dlg = dialog();
 let protocolSelect = dlg.querySelector('#pProtocol');
-ok('Provider protocol defaults chat with exact two choices', protocolSelect.value === 'chat' && protocolSelect.querySelectorAll('option').map((el) => el.value).join(',') === 'chat,responses');
+ok('Provider protocol defaults Chat with three wire formats', protocolSelect.value === 'chat' && protocolSelect.querySelectorAll('option').map((el) => el.value).join(',') === 'chat,responses,gemini-native');
 ok('Provider protocol has label and associated hint', Boolean(dlg.querySelector('label[for="pProtocol"]')) && protocolSelect.getAttribute('aria-describedby') === 'pProtocolHint' && dlg.querySelector('#pProtocolHint').textContent.includes('客户端接口不变'));
 dlg.dismiss();
 const providerSnapshot = structuredClone(STATE.config.providers);
@@ -601,6 +643,163 @@ for (const protocol of ['responses', 'chat']) {
 STATE.config.providers[0].protocol = 'bogus'; await pick('#reloadBtn').click(); goTab('providers'); pick('[data-edit="p1"]').click();
 ok('Invalid provider protocol readback falls back chat', dialog().querySelector('#pProtocol').value === 'chat');
 dialog().dismiss(); responders.delete('providers/save'); STATE.config.providers = providerSnapshot;
+
+console.log('\n[8a] Native Gemini preset, address/auth, save and readback');
+const beforeGeminiUI = structuredClone(STATE.config.providers), beforeGeminiPresets = structuredClone(STATE.presets);
+const geminiOfficialBase = 'https://generativelanguage.googleapis.com/v1beta';
+STATE.presets.push({ id: 'gemini-native', name: 'Gemini 原生', baseUrl: geminiOfficialBase, protocol: 'gemini-native', authStyle: 'x-goog-api-key' });
+responders.set('providers/save', (options) => {
+  const provider = JSON.parse(options.body).provider;
+  STATE.config.providers = [...STATE.config.providers, { ...provider, id: 'p-gemini-native', apiKey: undefined }];
+  return jsonRes({ ok: true });
+});
+await pick('#reloadBtn').click(); goTab('providers'); pick('#addProv').click(); dlg = dialog();
+const geminiType = dlg.querySelector('#pType');
+geminiType.value = 'gemini-native'; geminiType.onchange();
+ok('Gemini preset selects native protocol and locks official address and authentication', dlg.querySelector('#pProtocol').value === 'gemini-native' && dlg.querySelector('#pUrl').value === geminiOfficialBase && dlg.querySelector('#pUrl').readOnly && dlg.querySelector('#pAuth').value === 'x-goog-api-key' && dlg.querySelector('#pAuth').disabled);
+await dlg.querySelector('#dlgOk').click(); await settle();
+const savedGemini = calls.filter(c => c.path === 'providers/save').at(-1).body.provider;
+ok('Gemini preset submits HTTP native protocol without rewriting legacy providers', savedGemini.type === 'gemini-native' && savedGemini.protocol === 'gemini-native' && savedGemini.transport === 'http' && savedGemini.authStyle === 'x-goog-api-key' && STATE.config.providers[0].protocol === beforeGeminiUI[0].protocol);
+pick('[data-edit="p-gemini-native"]').click(); dlg = dialog();
+ok('Gemini editor and provider row read saved protocol', dlg.querySelector('#pProtocol').value === 'gemini-native' && pick('#pane').innerHTML.includes('Gemini 原生 · 文本、工具与识图'));
+dlg.dismiss(); responders.delete('providers/save'); STATE.config.providers = beforeGeminiUI; STATE.presets = beforeGeminiPresets;
+
+console.log('\n[8b] Custom authorization prefix preserves its separator');
+const authUiProviders = structuredClone(STATE.config.providers);
+responders.set('providers/save', (options) => {
+  const provider = JSON.parse(options.body).provider;
+  STATE.config.providers = STATE.config.providers.map((p) => p.id === provider.id ? { ...p, ...provider } : p);
+  return jsonRes({ ok: true, provider });
+});
+await pick('#reloadBtn').click(); goTab('providers'); pick('[data-edit="p1"]').click(); dlg = dialog();
+dlg.querySelector('#pAuth').value = 'custom'; dlg.querySelector('#pAuth').onchange();
+dlg.querySelector('#pHeadName').value = 'X-Custom-Key'; dlg.querySelector('#pHeadPrefix').value = 'Token ';
+await dlg.querySelector('#dlgOk').click(); await settle();
+ok('Custom auth save retains trailing space in the value prefix', calls.filter(c => c.path === 'providers/save').at(-1).body.provider.authHeaderPrefix === 'Token ');
+pick('[data-edit="p1"]').click(); dlg = dialog();
+ok('Reopened custom auth editor retains the exact saved prefix', dlg.querySelector('#pHeadPrefix').value === 'Token ');
+dlg.dismiss(); responders.delete('providers/save'); STATE.config.providers = authUiProviders;
+await pick('#reloadBtn').click(); goTab('overview');
+
+console.log('\n[9] Workers AI provider, native model and safe probe interactions');
+const nativeUiConfig = structuredClone(STATE.config), nativeUiPresets = structuredClone(STATE.presets);
+STATE.aiBound = false;
+STATE.presets.push({ id: 'workers-ai', name: 'Workers AI', transport: 'workers_ai', note: '使用 AI 绑定' });
+await pick('#reloadBtn').click(); goTab('providers'); pick('#addProv').click(); dlg = dialog();
+const nativeType = dlg.querySelector('#pType');
+dlg.querySelector('#pUrl').value = 'https://draft.invalid/v1'; dlg.querySelector('#pKey').value = 'typed-http-secret';
+dlg.querySelector('#pProtocol').value = 'responses'; dlg.querySelector('#pAuth').value = 'custom';
+dlg.querySelector('#pHeadName').value = 'X-Draft'; dlg.querySelector('#pStreamUsage').checked = false;
+nativeType.value = 'workers-ai'; nativeType.onchange();
+ok('Native preset hides HTTP fields and shows binding/usage explanation', dlg.querySelector('#httpProviderFields').hidden && !dlg.querySelector('#workersAIHint').hidden && dlg.querySelector('#workersAIHint').textContent.includes('当前未绑定 AI') && dlg.querySelector('#workersAIHint').textContent.includes('本地开发'));
+nativeType.value = 'deepseek'; nativeType.onchange();
+ok('Switching back restores typed HTTP URL, key, protocol, auth and usage preference', !dlg.querySelector('#httpProviderFields').hidden && dlg.querySelector('#pUrl').value === 'https://draft.invalid/v1' && dlg.querySelector('#pKey').value === 'typed-http-secret' && dlg.querySelector('#pProtocol').value === 'responses' && dlg.querySelector('#pAuth').value === 'custom' && dlg.querySelector('#pHeadName').value === 'X-Draft' && !dlg.querySelector('#pStreamUsage').checked);
+nativeType.value = 'workers-ai'; nativeType.onchange();
+await dlg.querySelector('#dlgOk').click(); await settle();
+const savedNative = calls.filter(c => c.path === 'providers/save').at(-1).body.provider;
+ok('Native save sends explicit transport and clears HTTP credentials', savedNative.transport === 'workers_ai' && savedNative.baseUrl === '' && savedNative.apiKey === '' && savedNative.protocol === 'chat' && savedNative.authHeaderName === '' && savedNative.authStyle === 'bearer');
+STATE.aiBound = true; await pick('#reloadBtn').click(); goTab('providers'); pick('#addProv').click(); dlg = dialog();
+dlg.querySelector('#pType').value = 'workers-ai'; dlg.querySelector('#pType').onchange();
+ok('Native AI binding availability hydrates from the real state response', dlg.querySelector('#workersAIHint').textContent.includes('当前已绑定 AI') && !dlg.querySelector('#workersAIHint').textContent.includes('当前未绑定 AI'));
+dlg.dismiss();
+const np = { id: 'p-native', name: 'Workers AI', type: 'workers-ai', transport: 'workers_ai', enabled: true };
+const nm = { id: 'm-native', providerId: np.id, alias: 'native-chat', model: '@cf/mock/chat', kind: 'chat', enabled: true, caps: { text: true, tools: true }, capabilityPolicy: { tools: 'catalog', text: 'supported', json: 'unsupported' } };
+STATE.config.providers.push(np); STATE.config.models.push(nm);
+await pick('#reloadBtn').click(); goTab('providers');
+const probesBefore = countCalls('providers/test'); pick('[data-test="p-native"]').click(); dlg = dialog();
+ok('Native probe opens usage confirmation before sending a request', countCalls('providers/test') === probesBefore && dlg.innerHTML.includes('消耗账号用量'));
+dlg.dismiss(); ok('Dismissing native probe sends no inference request', countCalls('providers/test') === probesBefore);
+responders.set('providers/test', () => jsonRes({ ok: true, ms: 2, message: '模拟成功' }));
+pick('[data-test="p-native"]').click(); await dialog().querySelector('#dlgOk').click(); await settle();
+ok('Explicit native probe sends confirmation once', countCalls('providers/test') === probesBefore + 1 && calls.filter(c => c.path === 'providers/test').at(-1).body.confirmInference === true);
+responders.delete('providers/test');
+responders.set('providers/discover', () => jsonRes({ error: { message: '当前 AI 目录不可用' } }, 400));
+pick('[data-discover="p-native"]').click(); await settle(); dlg = dialog();
+ok('Catalog API failure keeps a usable manual model input', Boolean(dlg.querySelector('#manual')) && !dlg.querySelector('#dlgOk').disabled);
+dlg.querySelector('#manual').value = '@cf/mock/manual'; await dlg.querySelector('#dlgOk').click(); await settle();
+ok('Manual native model add sends the entered ID without a successful catalog', calls.filter(c => c.path === 'models/add').at(-1).body.models[0].id === '@cf/mock/manual');
+responders.delete('providers/discover');
+goTab('models');
+ok('Model row separates task, upstream protocol and capability evidence', ['任务：chat', 'Workers AI 绑定', '文本 · 已确认支持', 'JSON 输出 · 已确认不支持', '工具调用 · 目录标注支持', '待确认：'].every(text => pick('#pane').innerHTML.includes(text)));
+pick('[data-edit="m-native"]').click(); dlg = dialog();
+ok('Native model editor offers explicit tools schema and disables unsupported modalities', Boolean(dlg.querySelector('#mNativeToolsFormat')) && dlg.querySelector('[data-cap="vision"]').disabled && dlg.querySelector('[data-cap="audio"]').disabled);
+dlg.querySelector('#mNativeToolsFormat').value = 'legacy';
+dlg.querySelector('[data-cap="tools"]').value = 'unsupported';
+dlg.querySelector('[data-cap="json"]').value = '';
+await dlg.querySelector('#dlgOk').click(); await settle();
+ok('Native tool schema roundtrips as a string', calls.filter(c => c.path === 'models/save').at(-1).body.model.nativeToolsFormat === 'legacy');
+const savedPolicy = calls.filter(c => c.path === 'models/save').at(-1).body.model;
+ok('Capability editor sends confirmation changes without rewriting legacy flags', savedPolicy.capabilityPolicy.tools === 'unsupported' && savedPolicy.capabilityPolicy.text === 'supported' && !('json' in savedPolicy.capabilityPolicy) && !('caps' in savedPolicy));
+goTab('settings');
+ok('Unselected native provider is excluded from vision choices', !pick('#set-visionModelId').querySelectorAll('option').some(o => o.value === nm.id));
+STATE.config.settings.visionModelId = nm.id; await pick('#reloadBtn').click(); goTab('settings');
+ok('Stored native vision choice is disabled with an explicit remedy', pick('#set-visionModelId').querySelectorAll('option').find(o => o.value === nm.id).disabled && pick('#status-visionModelId').textContent.includes('Workers AI'));
+pick('#set-visionModelId').value = ''; pick('#set-visionModelId').onchange();
+pick('#set-responsesStreamIdleMs').value = '35000';
+pick('#set-nativeTimeoutMs').value = '90000'; pick('#set-nativeStreamIdleMs').value = '45000';
+const settingsBefore = countCalls('settings/save'); await pick('#saveSet').click(); await settle();
+const nativeSettings = calls.filter(c => c.path === 'settings/save').at(-1).body.settings;
+ok('Responses idle timeout saves as its own numeric setting', nativeSettings.responsesStreamIdleMs === 35000);
+ok('Clearing stale native vision allows save with numeric native timeouts', countCalls('settings/save') === settingsBefore + 1 && nativeSettings.visionModelId === '' && nativeSettings.nativeTimeoutMs === 90000 && nativeSettings.nativeStreamIdleMs === 45000);
+STATE.config = nativeUiConfig; STATE.presets = nativeUiPresets; delete STATE.aiBound;
+await pick('#reloadBtn').click(); goTab('overview');
+
+console.log('\n[10] Stale configuration revision');
+STATE.config.revision = 'page-revision-1'; await pick('#reloadBtn').click(); goTab('settings');
+responders.set('settings/save', () => jsonRes({ error: { message: '配置已被其他页面更新，请刷新后检查并重新提交。' } }, 409));
+await pick('#saveSet').click(); await settle();
+ok('Settings mutation includes displayed revision and exposes conflict feedback', calls.filter(c => c.path === 'settings/save').at(-1).body.expectedRevision === 'page-revision-1' && pick('#status-visionModelId').textContent.includes('配置已被其他页面更新'));
+responders.delete('settings/save'); delete STATE.config.revision; goTab('overview');
+
+console.log('\n[11] Model context discovery, defaults and persisted edit readback');
+const contextUiSnapshot = structuredClone(STATE.config);
+responders.set('providers/discover', () => jsonRes({ ok: true, count: 2, models: [
+  { id: 'ctx-auto', kind: 'chat', caps: {}, contextWindow: 128000, contextWindowSource: 'upstream' },
+  { id: 'ctx-default', kind: 'chat', caps: {}, contextWindow: 128000, contextWindowSource: 'default' },
+] }));
+goTab('providers'); pick('[data-discover="p1"]').click(); await settle(); dlg = dialog();
+ok('Discovery shows upstream window and clearly labeled 128000 default', dlg.querySelector('#mlist').innerHTML.includes('128000 tokens · 上游读取') && dlg.querySelector('#mlist').innerHTML.includes('128000 tokens · 默认预填') && dlg.querySelector('#manualContextWindow').value === '128000');
+for (const id of ['ctx-auto', 'ctx-default']) { const checkbox = dlg.querySelector('[data-mid="' + id + '"]'); checkbox.checked = true; checkbox.onchange(); }
+dlg.querySelector('#manual').value = 'ctx-manual';
+await dlg.querySelector('#dlgOk').click(); await settle();
+const ctxAdded = calls.filter(c => c.path === 'models/add').at(-1).body.models;
+ok('Adding models sends upstream/default numeric values and source to the real save boundary', ctxAdded[0].contextWindow === 128000 && ctxAdded[0].contextWindowSource === 'upstream' && ctxAdded[1].contextWindow === 128000 && ctxAdded[1].contextWindowSource === 'default' && ctxAdded[2].contextWindow === 128000 && ctxAdded[2].contextWindowSource === 'default');
+responders.set('providers/discover', () => jsonRes({ ok: false, message: 'offline catalog unavailable' }));
+goTab('providers'); pick('[data-discover="p1"]').click(); await settle(); dlg = dialog();
+ok('Unavailable catalog prefills actual numeric value 128000 rather than placeholder only', dlg.querySelector('#manualContextWindow').value === '128000');
+dlg.querySelector('#manual').value = 'ctx-local-only'; dlg.querySelector('#manualContextWindow').value = '64000';
+await dlg.querySelector('#dlgOk').click(); await settle();
+const manualAdded = calls.filter(c => c.path === 'models/add').at(-1).body.models[0];
+ok('Manual catalog fallback uses supplied value and manual source', manualAdded.contextWindow === 64000 && manualAdded.contextWindowSource === 'manual');
+responders.delete('providers/discover');
+const contextModel = { ...STATE.config.models[0], id: 'ctx-edit', alias: 'context editor', contextWindow: 128000, contextWindowSource: 'upstream' };
+STATE.config.models.push(contextModel); await pick('#reloadBtn').click(); goTab('models');
+ok('Model chain displays saved context and source', pick('#pane').innerHTML.includes('上下文 128000 tokens · 上游读取'));
+ok('Model rows expose explicit enabled state and expandable upstream details', pick('#pane').innerHTML.includes('已启用') && pick('#pane').innerHTML.includes('<details class="model-details">'));
+pick('[data-edit="ctx-edit"]').click(); dlg = dialog();
+ok('Model editor reads automatic window into editable number field', dlg.querySelector('#mContextWindow').value === '128000' && dlg.querySelector('#mContextHint').textContent.includes('上游读取'));
+const editsBefore = countCalls('models/save'); dlg.querySelector('#mContextWindow').value = '0';
+await dlg.querySelector('#dlgOk').click(); await settle();
+ok('Invalid context is blocked before model save without closing the dialog', countCalls('models/save') === editsBefore && dialog() === dlg && dlg.querySelector('#dlgStatus').textContent.includes('整数'));
+ok('Context error is attached to the field and receives focus', dlg.querySelector('#mContextWindow').getAttribute('aria-invalid') === 'true' && !dlg.querySelector('#mContextError').hidden && document.activeElement === dlg.querySelector('#mContextWindow'));
+responders.set('models/save', options => {
+  const saved = JSON.parse(options.body).model;
+  STATE.config.models = STATE.config.models.map(m => m.id === saved.id ? { ...m, ...saved } : m);
+  return jsonRes({ ok: true, model: saved });
+});
+dlg.querySelector('#mContextWindow').value = '65536'; await dlg.querySelector('#dlgOk').click(); await settle();
+const savedContext = calls.filter(c => c.path === 'models/save').at(-1).body.model;
+ok('Manual edit submits integer 65536 and updates the chain after refresh', savedContext.contextWindow === 65536 && savedContext.contextWindowSource === 'manual' && pick('#pane').innerHTML.includes('上下文 65536 tokens · 手动设置'));
+pick('[data-edit="ctx-edit"]').click(); dlg = dialog();
+ok('Reopening editor retains numeric window and manual source', dlg.querySelector('#mContextWindow').value === '65536' && dlg.querySelector('#mContextHint').textContent.includes('手动设置'));
+responders.set('models/context-reference', () => jsonRes({reference:{source:'models.dev',match:'publisher',provider:'openai',model:contextModel.model,context:1050000,value:272000,updatedAt:1}}));
+await dlg.querySelector('#refreshReference').click(); await settle();
+ok('Reference refresh preserves manual window and shows both raw and capped values', dlg.querySelector('#mContextWindow').value === '65536' && dlg.querySelector('#mReference').textContent.includes('总窗口 1050000') && dlg.querySelector('#mReference').textContent.includes('保守窗口 272000'));
+await dlg.querySelector('#applyReference').click(); await dlg.querySelector('#dlgOk').click(); await settle();
+const adoptedReference = calls.filter(c => c.path === 'models/save').at(-1).body.model;
+ok('Explicit adoption persists registry source and separate raw reference', adoptedReference.contextWindow === 272000 && adoptedReference.contextWindowSource === 'models.dev' && adoptedReference.contextReference.context === 1050000);
+responders.delete('models/context-reference'); responders.delete('models/save'); STATE.config = contextUiSnapshot;
+await pick('#reloadBtn').click(); goTab('overview');
 
 writeFileSync('/tmp/ui-panes.json', JSON.stringify(seen, null, 2));
 globalThis.setTimeout = nativeSetTimeout;

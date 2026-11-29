@@ -11,12 +11,19 @@
 
 import { DurableObject } from 'cloudflare:workers';
 import { getSettings } from '../lib/settings.js';
-import { runAgentTurn, chatTools, trimHistory } from '../lib/agentloop.js';
+import { agentFeatures, supportsSessionModels } from '../lib/features.js';
+import { runAgentTurn, chatTools, contextCharBudget } from '../lib/agentloop.js';
 import { buildFetchChat } from '../lib/fetchchat.js';
+import { SessionImages } from '../lib/session-images.js';
 import { buildSystemPrompt, fileOverviewText } from '../lib/prompts.js';
 import { wsList, wsRead, wsWrite, wsEdit, wsDelete, wsSearch } from '../lib/workspace.js';
 import { webToolsSchema, webFetchEnabled, webSearchEnabled, execWebTool } from '../lib/webtools.js';
 import { normalizeWorkspacePath, truncateChars } from '../lib/textutil.js';
+import { readJsonBody, agentServerError, apiError } from '../lib/http.js';
+
+const TASK_PENDING = 1, TASK_DONE = 2, TASK_CANCELLED = 3, TASK_RUNNING = 4, TASK_FAILED = 5;
+const MAX_TASK_ATTEMPTS = 3;
+const AUTO_MODELS = new Set(['', 'auto', 'default', 'gateway', 'gw', 'any']);
 
 export class AgentSession extends DurableObject {
   constructor(state, env) {
@@ -29,6 +36,9 @@ export class AgentSession extends DurableObject {
     this.busy = false;
     this.abortCtl = null;
     this.sql = state.storage.sql;
+    if (supportsSessionModels(env)) {
+      this.sql.exec('CREATE TABLE IF NOT EXISTS session_config (id INTEGER PRIMARY KEY CHECK (id = 1), model TEXT NOT NULL, revision INTEGER NOT NULL)');
+    }
     this.sql.exec(
       'CREATE TABLE IF NOT EXISTS messages (' +
         'seq INTEGER PRIMARY KEY AUTOINCREMENT, ' +
@@ -40,6 +50,7 @@ export class AgentSession extends DurableObject {
         'reasoning TEXT NOT NULL DEFAULT ""' +
         ')'
     );
+    this.images = new SessionImages(state, env);
     // 旧库补列：SQLite 的 ADD COLUMN 没有 IF NOT EXISTS，靠异常吞掉重复执行
     try {
       this.sql.exec('ALTER TABLE messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ""');
@@ -55,6 +66,18 @@ export class AgentSession extends DurableObject {
         'created_at INTEGER NOT NULL' +
         ')'
     );
+    // 兼容已有 DO SQLite，无需外部 migration。
+    const cols = new Set(this.sql.exec('PRAGMA table_info(tasks)').toArray().map((c) => c.name));
+    for (const [name, type] of [
+      ['attempts', 'INTEGER NOT NULL DEFAULT 0'], ['last_error', 'TEXT NOT NULL DEFAULT ""'],
+      ['started_at', 'INTEGER NOT NULL DEFAULT 0'], ['finished_at', 'INTEGER NOT NULL DEFAULT 0'],
+      ['retryable', 'INTEGER NOT NULL DEFAULT 0'],
+    ]) {
+      if (!cols.has(name)) this.sql.exec('ALTER TABLE tasks ADD COLUMN ' + name + ' ' + type);
+    }
+    // 实例在执行中重启：副作用完成度未知，不交给平台无限重跑。
+    this.sql.exec('UPDATE tasks SET status = 5, retryable = 0, last_error = ?1, finished_at = ?2 WHERE status = 4',
+      '执行中断，副作用状态未知；请检查工作区后手动重试。', Date.now());
   }
 
   // ---------- 对内 HTTP ----------
@@ -65,32 +88,62 @@ export class AgentSession extends DurableObject {
       switch (url.pathname) {
         case '/stream':
           return this.upgradeStream(request);
+        case '/config':
+          return await this.handleSessionConfig(request);
+        case '/image':
+        case '/imagefile':
+          return await this.images.handle(request, { closing: () => this.deleting || this.resetting, sessionId: this._sessionId, waitUntil: (work) => this.state.waitUntil(work) });
         case '/history':
-          return this.json({ messages: this.loadMessages() });
+          return this.json(this.messagePage(url.searchParams.get('before'), url.searchParams.get('limit')));
         case '/tasks':
           return this.json({ tasks: this.pendingTasks() });
         case '/usage':
           return this.json({ usage: (await this.state.storage.get('session_usage')) || null });
         case '/message':
           return await this.restMessage(request);
+        case '/approvals':
+          return this.json({ approvals: (await this.state.storage.get('tool_approvals')) || [] });
+        case '/approve':
+          return await this.approveTool(request);
+        case '/retry-task':
+          return await this.retryTask(request);
         case '/stop':
           if (this.abortCtl) this.abortCtl.abort(new Error('stopped'));
           return this.json({ ok: true });
         case '/reset':
-          this.sql.exec('DELETE FROM messages');
-          this.sql.exec('UPDATE tasks SET status = 3 WHERE status = 1');
-          await this.state.storage.deleteAlarm();
-          this.broadcast({ type: 'tasks', tasks: [] });
-          return this.json({ ok: true });
-        case '/delete':
-          await this.state.storage.deleteAlarm();
-          await this.state.storage.deleteAll();
-          return this.json({ ok: true });
+        case '/delete': {
+          if (url.pathname === '/delete' && this.deleting && !this.resetting) return this.json({ ok: true });
+          if (this.busy || this.images.active || this.resetting || this.deleting) return this.json({ error: '会话忙，请等待聊天或生图结束。' }, 409);
+          const deleting = url.pathname === '/delete';
+          this.resetting = true;
+          let complete = false;
+          if (deleting) this.deleting = true;
+          try {
+            try { await this.images.clear(); }
+            catch { return apiError(503, '未能清理 R2 中的会话图片，请稍后重试。'); }
+            if (deleting) {
+              await this.state.storage.deleteAlarm();
+              await this.state.storage.deleteAll();
+            } else {
+              await this.state.storage.delete('tool_approvals');
+              this.sql.exec('DELETE FROM messages');
+              this.sql.exec('UPDATE tasks SET status = 3 WHERE status = 1');
+              await this.state.storage.deleteAlarm();
+              this.broadcast({ type: 'tasks', tasks: [] });
+            }
+            complete = true;
+            return this.json({ ok: true });
+          } finally {
+            this.resetting = false;
+            if (deleting && !complete) this.deleting = false;
+          }
+        }
         default:
           return this.json({ error: 'DO 里没有这个路径：' + url.pathname }, 404);
       }
     } catch (err) {
-      return this.json({ error: String((err && err.message) || err) }, 500);
+      if (err.status === 413 || err.status === 400) return this.json({ error: err.message }, err.status);
+      return agentServerError(err, this.env);
     }
   }
 
@@ -105,7 +158,8 @@ export class AgentSession extends DurableObject {
     const pair = new WebSocketPair();
     this.state.acceptWebSocket(pair[1]);
     // 连上先报个到，让前端确认会话还活着、当前是否在忙
-    this.send(pair[1], { type: 'hello', busy: this.busy });
+    const config = supportsSessionModels(this.env) && !this.deleting ? this.readSessionConfig() : null;
+    this.send(pair[1], { type: 'hello', busy: this.busy, ...(config ? { config } : {}) });
     this.send(pair[1], { type: 'tasks', tasks: this.pendingTasks() });
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
@@ -113,8 +167,9 @@ export class AgentSession extends DurableObject {
   async restMessage(request) {
     let body = {};
     try {
-      body = await request.json();
-    } catch {
+      body = await readJsonBody(request);
+    } catch (err) {
+      if (err.status === 413) throw err;
       /* 空体按参数缺失处理 */
     }
     const text = String(body.text || '').trim();
@@ -174,32 +229,116 @@ export class AgentSession extends DurableObject {
     for (const ws of this.state.getWebSockets()) this.send(ws, event);
   }
 
+  // ---------- 会话模型 ----------
+
+  readSessionConfig() {
+    return this.sql.exec('SELECT model, revision FROM session_config WHERE id = 1').toArray()[0] || null;
+  }
+
+  initSessionConfig(defaultModel) {
+    const model = String(defaultModel || '').trim();
+    // 读取默认值期间可能已有另一个请求初始化或更新；绝不覆盖已经保存的模型。
+    this.sql.exec('INSERT OR IGNORE INTO session_config (id, model, revision) VALUES (1, ?1, 1)',
+      AUTO_MODELS.has(model.toLowerCase()) ? 'auto' : model);
+    return this.readSessionConfig();
+  }
+
+  async handleSessionConfig(request) {
+    if (!supportsSessionModels(this.env)) return apiError(404, '此部署未启用会话模型配置。');
+    if (this.deleting) return apiError(404, '会话不存在。');
+    if (request.method === 'GET') {
+      let config = this.readSessionConfig();
+      if (!config) {
+        const settings = await getSettings(this.env.DB, { strict: true });
+        if (this.deleting) return apiError(404, '会话不存在。');
+        config = this.initSessionConfig(settings.model);
+      }
+      return this.json({ config });
+    }
+    if (request.method !== 'PATCH') return apiError(405, '不支持此请求方法。');
+    if (this.busy) return apiError(409, '会话正在运行，请在本轮结束后切换模型。');
+    const body = await readJsonBody(request, 4096);
+    const model = body && typeof body.model === 'string' ? body.model.trim() : '';
+    if (!model) return apiError(400, '请选择聊天模型或 auto。');
+    if (model !== 'auto') {
+      const { models } = await agentFeatures(this.env);
+      if (AUTO_MODELS.has(model.toLowerCase()) || !models.some((item) => item.id === model && item.kind === 'chat')) {
+        return apiError(400, '该模型未启用或不适用于对话，请重新选择。');
+      }
+    }
+    // 等请求体和网关配置时可能有对话/闹钟启动；提交前重新检查，此后同步写入。
+    if (this.deleting) return apiError(404, '会话不存在。');
+    if (this.busy) return apiError(409, '会话正在运行，请在本轮结束后切换模型。');
+    const config = this.sql.exec(
+      'INSERT INTO session_config (id, model, revision) VALUES (1, ?1, 1) ' +
+      'ON CONFLICT(id) DO UPDATE SET model = excluded.model, revision = session_config.revision + 1 RETURNING model, revision',
+      model,
+    ).toArray()[0];
+    this.broadcast({ type: 'session_config', config });
+    return this.json({ config });
+  }
+
   // ---------- 历史与任务 ----------
 
-  loadMessages() {
-    const rows = this.sql
-      .exec('SELECT seq, role, content, tool_calls, tool_call_id, created_at, reasoning FROM messages ORDER BY seq')
-      .toArray();
-    return rows;
+  messagePage(before, limit = 100) {
+    const size = Math.min(200, Math.max(1, Math.floor(Number(limit) || 100)));
+    const seq = before === null || before === undefined || before === '' ? Number.MAX_SAFE_INTEGER : Number(before);
+    if (!Number.isSafeInteger(seq) || seq <= 0) throw Object.assign(new Error('历史游标不合法。'), { status: 400 });
+    const rows = this.sql.exec('SELECT seq, role, content, tool_calls, tool_call_id, created_at, reasoning FROM messages WHERE seq < ?1 ORDER BY seq DESC LIMIT ?2', seq, size + 1).toArray();
+    const hasMore = rows.length > size;
+    const messages = rows.slice(0, size).reverse();
+    for (const row of messages) if (row.role === 'image') {
+      row.image = this.images.present(JSON.parse(row.content));
+      row.content = '';
+    }
+    return { messages, has_more: hasMore, next_before: hasMore ? messages[0].seq : null };
+  }
+
+  loadMessages() { return this.messagePage().messages; }
+
+  contextMessages(budget = 96000) {
+    const rows = [];
+    let before = Number.MAX_SAFE_INTEGER, chars = 0;
+    const hardLimit = Math.min(1000000, Math.max(256000, budget * 2));
+    for (let page = 0; page < 400; page++) {
+      const batch = this.sql.exec('SELECT seq, role, substr(content, 1, ?2) AS content, substr(tool_calls, 1, ?2) AS tool_calls, length(content) + length(tool_calls) AS original_chars, tool_call_id FROM messages WHERE seq < ?1 AND image_id IS NULL ORDER BY seq DESC LIMIT 10', before, hardLimit).toArray();
+      if (!batch.length) return rows.reverse();
+      for (const row of batch) {
+        if (row.original_chars > hardLimit || chars + row.content.length + row.tool_calls.length > hardLimit) throw new Error('最近一段会话超出上下文安全上限，请新建会话后继续。');
+        rows.push(row); chars += row.content.length + row.tool_calls.length;
+        if (row.role === 'user' && chars >= budget) return rows.reverse();
+      }
+      before = batch[batch.length - 1].seq;
+    }
+    throw new Error('最近一段会话过长，请新建会话后继续。');
   }
 
   pendingTasks() {
     return this.sql
-      .exec('SELECT id, instruction, due_at, created_at FROM tasks WHERE status = 1 ORDER BY due_at')
+      .exec('SELECT id, instruction, due_at, created_at, status, attempts, last_error, started_at, finished_at, retryable FROM tasks WHERE status IN (1, 4, 5) ORDER BY due_at')
       .toArray();
   }
 
   // ---------- 工具执行 ----------
 
-  makeExecTool(settings) {
+  makeExecTool(settings, { confirmed = false } = {}) {
     return async (name, args) => {
+      if (!confirmed && ['workspace_delete', 'web_search', 'web_fetch'].includes(name)) {
+        const approvals = ((await this.state.storage.get('tool_approvals')) || []).filter((a) => a.expires_at > Date.now());
+        if (approvals.length >= 20) return { ok: false, error: '待确认操作过多，请先处理现有确认。' };
+        const item = { id: crypto.randomUUID(), name, args, destination: name === 'web_search' ? settings.webSearchUrl : name === 'web_fetch' ? args.url : '', expires_at: Date.now() + 10 * 60_000 };
+        approvals.push(item);
+        await this.state.storage.put('tool_approvals', approvals);
+        this.broadcast({ type: 'approvals', approvals });
+        return { ok: false, requires_confirmation: true, approval_id: item.id, error: '该删除/联网操作未执行。请用户在确认卡中检查完整参数后确认；不得重复请求。' };
+      }
       const r2 = this.env.WORKSPACE;
       const db = this.env.DB;
       switch (name) {
         case 'workspace_list':
           return wsList(r2, args.prefix, args.cursor);
         case 'workspace_read':
-          return wsRead(r2, args.path, args.offset, settings.readMaxChars);
+          return wsRead(r2, args.path, args.offset, settings.readMaxChars, db);
         case 'workspace_write':
           return wsWrite(r2, db, args.path, args.content, settings.writeMaxChars);
         case 'workspace_edit':
@@ -207,9 +346,10 @@ export class AgentSession extends DurableObject {
         case 'workspace_delete':
           return wsDelete(r2, db, args.paths);
         case 'workspace_search':
-          return wsSearch(db, args.query);
+          return wsSearch(db, args.query, 10, r2, true);
         case 'web_search':
         case 'web_fetch':
+          if ((name === 'web_search' && !webSearchEnabled(settings)) || (name === 'web_fetch' && !webFetchEnabled(settings))) return { ok: false, error: '联网工具已关闭。' };
           return execWebTool(name, args, settings);
         case 'schedule_task':
           return this.scheduleTask(args, settings);
@@ -217,6 +357,52 @@ export class AgentSession extends DurableObject {
           return { ok: false, error: '没有这个工具：' + name };
       }
     };
+  }
+
+  async approveTool(request) {
+    const body = await readJsonBody(request, 4096);
+    if (this.busy || this.resetting || this.deleting) return this.json({ error: '会话正在处理，请等回合结束再确认。' }, 409);
+    // 与 turn/alarm 共用锁；必须在第一个 await 前取得。
+    this.busy = true;
+    try {
+      const approvals = (await this.state.storage.get('tool_approvals')) || [];
+      const item = approvals.find((a) => a.id === body.id && a.expires_at > Date.now());
+      if (!item) return this.json({ error: '确认已过期或已被使用。' }, 409);
+      // 先消费持久授权，再执行：失败不重放可能已提交的操作。
+      const rest = approvals.filter((a) => a.id !== item.id && a.expires_at > Date.now());
+      await this.state.storage.put('tool_approvals', rest);
+      this.broadcast({ type: 'approvals', approvals: rest });
+      if (body.confirm !== true) return this.json({ ok: true, cancelled: true });
+      let result;
+      try {
+        const settings = await getSettings(this.env.DB);
+        if (item.name === 'web_search' && item.destination !== settings.webSearchUrl) {
+          result = { ok: false, error: '搜索目的地已变化，请重新获取确认。' };
+        } else result = await this.makeExecTool(settings, { confirmed: true })(item.name, item.args);
+      }
+      catch (err) { result = { ok: false, error: String((err && err.message) || err) }; }
+      const content = '[用户确认操作] ' + item.name + '\n' + JSON.stringify(result);
+      this.sql.exec('INSERT INTO messages (role, content, created_at) VALUES (?1, ?2, ?3)', 'assistant', content, Date.now());
+      this.broadcast({ type: 'notice', text: content });
+      return this.json({ ok: Boolean(result && result.ok), result });
+    } finally { this.busy = false; }
+  }
+
+  async retryTask(request) {
+    const body = await readJsonBody(request, 4096);
+    if (this.busy || this.resetting || this.deleting) return this.json({ error: '会话忙，请稍后重试。' }, 409);
+    this.sql.exec('UPDATE tasks SET status = 1, attempts = 0, due_at = ?1, retryable = 0 WHERE id = ?2 AND status = 5', Date.now() + 1000, String(body.id || ''));
+    await this.rearmAlarm();
+    this.broadcast({ type: 'tasks', tasks: this.pendingTasks() });
+    return this.json({ ok: true });
+  }
+
+  logTaskFailure(id, code) {
+    if (this.env.SILENCE_ERRORS === '1') return;
+    // id 来自持久任务，避免任意指令/消息/URL/密钥进入运维日志。
+    const taskId = /^[A-Za-z0-9_-]{1,80}$/.test(id) ? id : 'unknown';
+    const safeCode = ['alarm_setup_failed', 'task_retry_scheduled', 'task_failed'].includes(code) ? code : 'task_failed';
+    console.error('agent task failure:', { request_id: crypto.randomUUID(), task_id: taskId, code: safeCode });
   }
 
   async scheduleTask(args, settings) {
@@ -229,26 +415,42 @@ export class AgentSession extends DurableObject {
     const id = 'task_' + Math.random().toString(36).slice(2, 10);
     const dueAt = Date.now() + minutes * 60_000;
     this.sql.exec('INSERT INTO tasks (id, instruction, due_at, status, created_at) VALUES (?1, ?2, ?3, 1, ?4)', id, instruction, dueAt, Date.now());
-    const existing = await this.state.storage.getAlarm();
-    if (!existing || dueAt < existing) await this.state.storage.setAlarm(dueAt);
+    try {
+      const existing = await this.state.storage.getAlarm();
+      if (!existing || dueAt < existing) await this.state.storage.setAlarm(dueAt);
+    } catch (err) {
+      this.sql.exec('UPDATE tasks SET status = 5, last_error = ?1, finished_at = ?2 WHERE id = ?3', '设置闹钟失败：' + String(err.message || err), Date.now(), id);
+      this.logTaskFailure(id, 'alarm_setup_failed');
+      return { ok: false, id, error: '任务已登记但闹钟设置失败，请手动重试。' };
+    }
+    this.broadcast({ type: 'tasks', tasks: this.pendingTasks() });
     return { ok: true, id, due_at: dueAt, delay_minutes: minutes };
   }
 
   // ---------- 回合 ----------
 
-  async runTurn(userText, emit) {
+  async runTurn(userText, emit, { lockHeld = false } = {}) {
+    if (this.resetting || this.deleting || (!lockHeld && this.busy)) return { ok: false, error: '会话忙。', reason: 'busy', retryable: false };
     this.busy = true;
     this.abortCtl = new AbortController();
-    const touched = { paths: [] };
+    let result;
     try {
-      const settings = await getSettings(this.env.DB);
+      const sessionModels = supportsSessionModels(this.env);
+      if (sessionModels && this.deleting) throw new Error('会话不存在。');
+      const config = sessionModels ? this.readSessionConfig() : null;
+      const settings = await getSettings(this.env.DB, { strict: sessionModels && !config });
+      // REST、WebSocket 和闹钟都走这里；模型在一轮开始时确定，工具循环中不变。
+      if (sessionModels) settings.model = (config || this.initSessionConfig(settings.model)).model;
+      const fetchChat = buildFetchChat(this.env, settings);
+      const contextWindow = fetchChat.contextWindowPromise ? await fetchChat.contextWindowPromise : 0;
+      const historyCharBudget = contextCharBudget(contextWindow, settings.maxHistoryChars);
 
       emit({ type: 'busy', on: true });
-      const list = await wsList(this.env.WORKSPACE).catch(() => ({ files: [] }));
+      const list = await wsList(this.env.WORKSPACE, '', '', this.env.DB).catch(() => ({ files: [] }));
       const overview = fileOverviewText(list.files);
 
       const history = [];
-      for (const row of this.loadMessages()) {
+      for (const row of this.contextMessages(historyCharBudget)) {
         if (row.role === 'user') history.push({ role: 'user', content: row.content });
         else if (row.role === 'assistant') {
           const calls = row.tool_calls ? JSON.parse(row.tool_calls) : [];
@@ -272,7 +474,8 @@ export class AgentSession extends DurableObject {
         );
       };
 
-      const result = await runAgentTurn({
+      result = await runAgentTurn({
+        signal: this.abortCtl.signal,
         history,
         userText,
         emit,
@@ -280,20 +483,21 @@ export class AgentSession extends DurableObject {
         onAppend: persist,
         maxToolCalls: settings.maxToolCalls,
         maxHistoryChars: settings.maxHistoryChars,
+        contextWindow,
         systemPrompt: settings.systemPrompt,
         fileOverview: overview,
         // 联网工具按设置动态注册；提示词里也告诉模型有这些能力
         tools: chatTools().concat(webToolsSchema(settings)),
         web: { search: webSearchEnabled(settings), fetch: webFetchEnabled(settings) },
         // 模型通道的独立/内嵌切换收敛在装配点里（独立版走 HTTP 调网关，合并版直调 runChain）
-        fetchChat: buildFetchChat(this.env, settings),
+        fetchChat,
       });
 
       // 首条消息定会话标题；顺手把会话列表的时间戳顶上去
       if (this.env.DB) {
         try {
           const title = truncateChars(userText.replace(/\s+/g, ' '), 40);
-          this.env.DB.prepare(
+          await this.env.DB.prepare(
             'UPDATE sessions SET updated_at = ?1, title = CASE WHEN title = \'\' THEN ?2 ELSE title END WHERE id = ?3'
           )
             .bind(Date.now(), title, this.sessionId())
@@ -319,8 +523,13 @@ export class AgentSession extends DurableObject {
         emit({ type: 'files_changed', paths: result.filesTouched });
       }
       return result;
+    } catch (err) {
+      const error = String((err && err.message) || err);
+      emit({ type: 'error', message: error });
+      emit({ type: 'turn_done', ok: false, error });
+      return { ok: false, error, reason: 'turn_exception', retryable: false, sideEffectsStarted: true };
     } finally {
-      this.busy = false;
+      if (!lockHeld) this.busy = false;
       this.abortCtl = null;
       emit({ type: 'busy', on: false });
     }
@@ -332,21 +541,44 @@ export class AgentSession extends DurableObject {
 
   // ---------- 定时唤醒 ----------
 
-  async alarm() {
-    const now = Date.now();
-    const due = this.sql
-      .exec('SELECT id, instruction FROM tasks WHERE status = 1 AND due_at <= ?1 ORDER BY due_at', now)
-      .toArray();
-    for (const t of due) {
-      this.sql.exec('UPDATE tasks SET status = 2 WHERE id = ?1', t.id);
-      try {
-        await this.runTurn('[定时任务] ' + t.instruction, (e) => this.broadcast(e));
-      } catch {
-        /* 单个任务失败不拖累后面的 */
-      }
-    }
-    // 还有没到点的任务就把闹钟再上到最近的一个
+  async rearmAlarm() {
     const next = this.sql.exec('SELECT MIN(due_at) AS due_at FROM tasks WHERE status = 1').toArray()[0];
-    if (next && next.due_at) await this.state.storage.setAlarm(next.due_at);
+    if (next && next.due_at) await this.state.storage.setAlarm(Math.max(Date.now() + 1000, next.due_at));
+    else await this.state.storage.deleteAlarm();
+  }
+
+  async alarm() {
+    if (this.resetting || this.deleting) return;
+    if (this.busy) {
+      // 忙等待不算执行尝试，不改变任务状态；不短间隔自旋。
+      await this.state.storage.setAlarm(Date.now() + 30_000);
+      return;
+    }
+    this.busy = true;
+    try {
+      const due = this.sql.exec('SELECT id, instruction, attempts FROM tasks WHERE status = 1 AND due_at <= ?1 ORDER BY due_at', Date.now()).toArray();
+      for (const task of due) {
+        const attempts = task.attempts + 1;
+        this.sql.exec('UPDATE tasks SET status = 4, attempts = ?1, started_at = ?2, last_error = ?3 WHERE id = ?4 AND status = 1', attempts, Date.now(), '', task.id);
+        let result;
+        try { result = await this.runTurn('[定时任务] ' + task.instruction, (e) => this.broadcast(e), { lockHeld: true }); }
+        catch (err) { result = { ok: false, error: String(err.message || err), retryable: false, sideEffectsStarted: true }; }
+        if (result && result.ok === true) {
+          this.sql.exec('UPDATE tasks SET status = 2, finished_at = ?1, retryable = 0 WHERE id = ?2', Date.now(), task.id);
+        } else {
+          const retry = result && result.retryable === true && result.sideEffectsStarted === false && attempts < MAX_TASK_ATTEMPTS;
+          const error = (result && result.error) || '回合未返回成功状态。';
+          this.sql.exec('UPDATE tasks SET status = ?1, due_at = ?2, last_error = ?3, retryable = ?4, finished_at = ?5 WHERE id = ?6',
+            retry ? TASK_PENDING : TASK_FAILED, retry ? Date.now() + 30_000 * 2 ** (attempts - 1) : Date.now(),
+            error, retry ? 1 : 0, Date.now(), task.id);
+          this.logTaskFailure(task.id, retry ? 'task_retry_scheduled' : 'task_failed');
+          this.broadcast({ type: 'notice', text: '定时任务失败：' + error + (retry ? '（有限退避后重试）' : '（不自动重跑，请检查后手动重试）') });
+        }
+        this.broadcast({ type: 'tasks', tasks: this.pendingTasks() });
+      }
+    } finally {
+      this.busy = false;
+      await this.rearmAlarm();
+    }
   }
 }

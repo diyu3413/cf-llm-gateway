@@ -37,6 +37,7 @@ export function renderLanding(origin) {
     '<div class="logo">🛰️</div><h1 class="headline-s">LLM Gateway</h1>' +
     '<p class="body-m muted" style="margin:8px 0 20px">OpenAI 兼容的多模型聚合网关，跑在 Cloudflare 上。</p>' +
     '<pre class="code" style="text-align:left">' + origin + '/v1/chat/completions</pre>' +
+    '<pre class="code" style="text-align:left">' + origin + '/v1/responses</pre>' +
     '<div style="margin-top:20px"><a class="btn" href="/admin" style="text-decoration:none;justify-content:center;width:100%">打开控制台</a></div>' +
     '</div></div></body></html>'
   );

@@ -1,8 +1,19 @@
-// 提供商预设。baseUrl 均为"OpenAI 兼容"端点，即在其后拼 /chat/completions、/models。
-// 注意：厂商随时可能调整地址，面板里所有字段都可手工改，预设只是省事用的。
-// authStyle: bearer(默认) | api-key | x-api-key | custom
+// 提供商预设：OpenAI 兼容 HTTP、Gemini 原生 HTTP、或本账号的 Workers AI 绑定。
+// 兼容层地址可编辑；Gemini 原生固定使用 Google 官方端点。
+// authStyle: bearer(默认) | api-key | x-api-key | x-goog-api-key | custom
+
+export const GEMINI_NATIVE_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 export const PROVIDER_PRESETS = [
+  {
+    id: 'workers-ai',
+    name: 'Cloudflare Workers AI（原生绑定）',
+    transport: 'workers_ai',
+    protocol: 'chat',
+    baseUrl: '',
+    region: 'global',
+    note: '使用当前部署所在 Cloudflare 账号的 AI 绑定，无需 API Key。首版支持文本聊天和 embeddings；模型目录不代表账号已获使用授权，实际可用性及费用以 Cloudflare 为准。',
+  },
   {
     id: 'openai',
     name: 'OpenAI',
@@ -34,6 +45,15 @@ export const PROVIDER_PRESETS = [
     authStyle: 'bearer',
     region: 'global',
     note: '走 Google 的 OpenAI 兼容层，不是原生 generateContent。',
+  },
+  {
+    id: 'gemini-native',
+    name: 'Google Gemini（原生 API · 文本、工具与识图）',
+    protocol: 'gemini-native',
+    baseUrl: GEMINI_NATIVE_BASE,
+    authStyle: 'x-goog-api-key',
+    region: 'global',
+    note: '使用 Gemini Developer API 的 generateContent；支持文本、普通函数工具及内联图片理解；不生成图片。原有 Gemini 兼容层可继续使用。',
   },
   {
     id: 'qwen',
@@ -189,6 +209,9 @@ export function buildAuthHeaders(provider) {
       break;
     case 'x-api-key':
       headers['x-api-key'] = key;
+      break;
+    case 'x-goog-api-key':
+      headers['x-goog-api-key'] = key;
       break;
     case 'custom':
       if (provider.authHeaderName) {

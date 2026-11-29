@@ -6,7 +6,7 @@
 //  - D1 (DB)：settings、会话列表、文件索引 + FTS5 —— 全是行数很小的元数据
 //  - DO (SESSIONS)：每会话一个实例，消息历史存它自带 SQLite，不占 D1 额度
 
-import { jsonResponse, htmlResponse, apiError, readJsonBody, clientIp } from './lib/http.js';
+import { jsonResponse, htmlResponse, apiError, agentServerError, readJsonBody, readTextBody, clientIp } from './lib/http.js';
 import { timingSafeEqual } from './lib/crypto.js';
 import {
   getAdminPassword,
@@ -37,9 +37,8 @@ export async function handleAgent(request, env, ctx, opts = {}) {
   try {
     return await route(request, env, ctx, opts);
   } catch (err) {
-    const message = (err && err.message) || String(err);
-    if (!env || env.SILENCE_ERRORS !== '1') console.error('agent error:', message);
-    return apiError(500, '服务内部错误：' + message);
+    if (err && (err.status === 413 || err.status === 400)) return apiError(err.status, err.message || '请求不合法。', err.code || null);
+    return agentServerError(err, env);
   }
 }
 
@@ -72,8 +71,9 @@ async function route(request, env, ctx, opts = {}) {
     if (!rate.ok) return apiError(429, '尝试次数过多，请等 10 分钟再试。');
     let body = {};
     try {
-      body = await readJsonBody(request);
-    } catch {
+      body = await readJsonBody(request, 4096);
+    } catch (err) {
+      if (err.status === 413) throw err;
       body = {};
     }
     if (!timingSafeEqual(String(body.password || ''), password)) {
@@ -148,7 +148,7 @@ async function route(request, env, ctx, opts = {}) {
     return jsonResponse({ ok: true, sessions: results || [] });
   }
   if (path === '/api/sessions' && method === 'POST') {
-    const body = await readJsonBody(request).catch(() => ({}));
+    const body = await readJsonBody(request).catch((err) => { if (err.status === 413) throw err; return {}; });
     const id = 's_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     const now = Date.now();
     await env.DB.prepare('INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)').bind(
@@ -165,14 +165,63 @@ async function route(request, env, ctx, opts = {}) {
     const sub = m[2] || '';
     const stub = env.SESSIONS.get(env.SESSIONS.idFromName(sessionId));
 
+    if (sub === '/image' || sub === '/imagefile') {
+      const allowed = sub === '/image' ? ['GET', 'POST', 'PATCH'] : ['GET'];
+      if (!allowed.includes(method)) return apiError(405, '不支持此图片操作。');
+      const type = request.headers.get('Content-Type') || '';
+      const upload = method === 'POST' && /^multipart\/form-data\s*;/i.test(type);
+      if (method !== 'GET') {
+        const origin = request.headers.get('Origin');
+        if (origin && origin !== url.origin) return apiError(403, '图片操作只接受本站请求。');
+        if (!upload && !/^application\/json(?:\s*;|$)/i.test(type)) return apiError(415, '图片操作只接受 JSON 或图片上传表单。');
+      }
+      const exists = await env.DB.prepare('SELECT id FROM sessions WHERE id = ?1').bind(sessionId).first();
+      if (!exists) return apiError(404, '会话不存在。');
+      const to = new URL('https://do' + sub);
+      to.search = url.search;
+      if (upload) {
+        if (request.headers.get('Sec-Fetch-Site') === 'cross-site') return apiError(403, '图片操作只接受本站请求。');
+        const headers = new Headers({ 'Content-Type': type });
+        for (const key of ['Content-Length', 'Content-Encoding']) if (request.headers.has(key)) headers.set(key, request.headers.get(key));
+        return stub.fetch(new Request(to.href, { method, body: request.body, headers, duplex: 'half' }));
+      }
+      const body = method === 'GET' ? undefined : JSON.stringify(await readJsonBody(request, 64 * 1024));
+      return stub.fetch(to.href, { method, ...(body === undefined ? {} : { body, headers: { 'Content-Type': 'application/json' } }) });
+    }
+
+    if (sub === '/config' && (method === 'GET' || method === 'PATCH')) {
+      const exists = await env.DB.prepare('SELECT id FROM sessions WHERE id = ?1').bind(sessionId).first();
+      if (!exists) return apiError(404, '会话不存在。');
+      const body = method === 'PATCH' ? JSON.stringify(await readJsonBody(request, 4096)) : undefined;
+      const res = await stub.fetch('https://do/config', { method, ...(body === undefined ? {} : {
+        body, headers: { 'Content-Type': 'application/json' },
+      }) });
+      return new Response(res.body, { status: res.status, headers: {
+        'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
+      } });
+    }
+
+    if (method === 'PATCH' && !sub) {
+      // 重命名会话：空标题视为无效请求，不动库里那一行。
+      // 手动命名过的会话 title 非空，DO 首条消息的自动命名（CASE WHEN title = ''）不会覆盖它。
+      const body = await readJsonBody(request).catch((err) => { if (err.status === 413) throw err; return {}; });
+      const title = String(body.title || '').trim().slice(0, 60);
+      if (!title) return apiError(400, '会话名不能为空。');
+      await env.DB.prepare('UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3')
+        .bind(title, Date.now(), sessionId).run();
+      return jsonResponse({ ok: true, title });
+    }
     if (method === 'DELETE' && !sub) {
-      await stub.fetch(new Request('https://do/delete', { method: 'POST' })).catch(() => {});
+      const deleted = await stub.fetch(new Request('https://do/delete', { method: 'POST' }));
+      if (!deleted.ok) return new Response(deleted.body, { status: deleted.status, headers: { 'Content-Type': 'application/json' } });
       await env.DB.prepare('DELETE FROM sessions WHERE id = ?1').bind(sessionId).run();
       return jsonResponse({ ok: true });
     }
     if (method === 'GET' && sub === '/messages') {
-      const res = await stub.fetch('https://do/history');
-      return new Response(res.body, { status: res.status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+      const historyUrl = new URL('https://do/history');
+      for (const key of ['before', 'limit']) if (url.searchParams.has(key)) historyUrl.searchParams.set(key, url.searchParams.get(key));
+      const res = await stub.fetch(historyUrl.toString());
+      return new Response(res.body, { status: res.status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' } });
     }
     if (method === 'GET' && sub === '/tasks') {
       const res = await stub.fetch('https://do/tasks');
@@ -180,6 +229,16 @@ async function route(request, env, ctx, opts = {}) {
     }
     if (method === 'GET' && sub === '/usage') {
       const res = await stub.fetch('https://do/usage');
+      return new Response(res.body, { status: res.status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+    }
+    if (method === 'GET' && sub === '/approvals') {
+      const res = await stub.fetch('https://do/approvals');
+      return new Response(res.body, { status: res.status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+    }
+    if (method === 'POST' && (sub === '/approve' || sub === '/retry' || sub === '/stop')) {
+      const target = sub === '/retry' ? '/retry-task' : sub;
+      const body = sub === '/stop' ? {} : await readJsonBody(request, 4096);
+      const res = await stub.fetch('https://do' + target, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       return new Response(res.body, { status: res.status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
     }
     if (method === 'POST' && sub === '/message') {
@@ -199,32 +258,31 @@ async function route(request, env, ctx, opts = {}) {
 
   // ---- 文件 ----
   if (path === '/api/files' && method === 'GET') {
-    const result = await wsList(env.WORKSPACE, url.searchParams.get('prefix') || '', url.searchParams.get('cursor') || '');
+    const result = await wsList(env.WORKSPACE, url.searchParams.get('prefix') || '', url.searchParams.get('cursor') || '', env.DB);
     return jsonResponse(result);
   }
   if (path === '/api/file' && method === 'GET') {
-    const result = await wsRead(env.WORKSPACE, url.searchParams.get('path') || '', Number(url.searchParams.get('offset') || 0), 524_288);
+    const result = await wsRead(env.WORKSPACE, url.searchParams.get('path') || '', Number(url.searchParams.get('offset') || 0), 524_288, env.DB);
     return jsonResponse(result);
   }
   if (path === '/api/file' && method === 'PUT') {
     const body = await readJsonBody(request);
     const result = await wsWrite(env.WORKSPACE, env.DB, body.path, body.content, 2_000_000);
-    return jsonResponse(result, { status: result.ok ? 200 : 400 });
+    return jsonResponse(result, { status: result.ok ? (result.degraded ? 202 : 200) : (result.degraded ? 503 : 400) });
   }
   if (path === '/api/file' && method === 'DELETE') {
     const result = await wsDelete(env.WORKSPACE, env.DB, url.searchParams.get('path') || '');
-    return jsonResponse(result, { status: result.ok ? 200 : 400 });
+    return jsonResponse(result, { status: result.ok ? (result.degraded ? 202 : 200) : (result.degraded ? 503 : 400) });
   }
   if (path === '/api/upload' && method === 'POST') {
     // 文本文件直传：路径走查询参数，正文是原始请求体
     const p = normalizeWorkspacePath(url.searchParams.get('path') || '');
-    const text = await request.text();
-    if (text.length > 2_000_000) return apiError(400, '单文件上限 200 万字符。');
+    const text = await readTextBody(request, 2_000_000);
     const result = await wsWrite(env.WORKSPACE, env.DB, p, text, 2_000_000);
-    return jsonResponse(result, { status: result.ok ? 200 : 400 });
+    return jsonResponse(result, { status: result.ok ? (result.degraded ? 202 : 200) : (result.degraded ? 503 : 400) });
   }
   if (path === '/api/search' && method === 'GET') {
-    const result = await wsSearch(env.DB, url.searchParams.get('q') || '');
+    const result = await wsSearch(env.DB, url.searchParams.get('q') || '', 10, env.WORKSPACE);
     return jsonResponse(result);
   }
   if (path === '/api/download' && method === 'GET') {

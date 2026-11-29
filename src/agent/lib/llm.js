@@ -21,12 +21,21 @@ export function normalizeBaseUrl(raw) {
  * 超时设计：只限时"等到响应头"（推理模型首包慢，60s 宽裕）；流开始后改判
  * "空闲超时"——每收到一个 chunk 就续期，上游停摆 120s 才掐断。
  */
-export async function chatStream({ baseUrl, apiKey, model, messages, tools, onDelta, onReasoning, headerTimeoutMs = 60_000, idleTimeoutMs = 120_000 }) {
+export async function chatStream({ baseUrl, apiKey, model, messages, tools, onDelta, onReasoning, signal, budget, headerTimeoutMs = 60_000, idleTimeoutMs = 120_000 }) {
   const base = normalizeBaseUrl(baseUrl);
   if (!base) throw new Error('还没有配置网关地址，请先到「设置」页填写。');
   if (!apiKey) throw new Error('还没有配置网关密钥，请先到「设置」页填写。');
+  if (signal && signal.aborted) throw signal.reason || new Error('已停止。');
+  if (budget) budget.consume();
 
   const controller = new AbortController();
+  const stop = () => controller.abort(signal.reason || new Error('已停止。'));
+  if (signal) signal.addEventListener('abort', stop, { once: true });
+  const cleanup = () => {
+    clearTimeout(headerTimer);
+    clearTimeout(idleTimer);
+    if (signal) signal.removeEventListener('abort', stop);
+  };
   let headersDone = false;
   let idleTimer = null;
   const armIdle = () => {
@@ -55,8 +64,8 @@ export async function chatStream({ baseUrl, apiKey, model, messages, tools, onDe
       signal: controller.signal,
     });
   } catch (err) {
-    clearTimeout(headerTimer);
-    clearTimeout(idleTimer);
+    cleanup();
+    if (signal && signal.aborted) throw signal.reason || new Error('已停止。');
     const aborted = err && (err.name === 'AbortError' || err.name === 'TimeoutError');
     throw new Error(
       aborted
@@ -70,17 +79,19 @@ export async function chatStream({ baseUrl, apiKey, model, messages, tools, onDe
   clearTimeout(headerTimer);
 
   if (!res.ok) {
-    clearTimeout(idleTimer);
+    cleanup();
     let detail = '';
     try {
       detail = (await res.text()).slice(0, 400);
     } catch {
       detail = '';
     }
-    throw new Error('网关返回 ' + res.status + '：' + (detail || res.statusText));
+    const failure = new Error('网关返回 ' + res.status + '：' + (detail || res.statusText));
+    failure.retryable = res.status === 429 || res.status >= 500;
+    throw failure;
   }
   if (!res.body) {
-    clearTimeout(idleTimer);
+    cleanup();
     throw new Error('网关没有返回响应体。');
   }
 
@@ -98,21 +109,10 @@ export async function chatStream({ baseUrl, apiKey, model, messages, tools, onDe
         },
       })
     );
-    const parsed = await consumeOpenAIStream(tracked, { onDelta, onReasoning });
-    clearTimeout(idleTimer);
-    return parsed;
+    return await consumeOpenAIStream(tracked, { onDelta, onReasoning });
   } catch (err) {
-    clearTimeout(idleTimer);
-    const aborted = err && (err.name === 'AbortError' || err.name === 'TimeoutError');
-    // 流已经吐了一部分的中断，把已有内容带回去，让上层决定算成功还是报错
-    const partial = await salvageParsed(err);
-    if (partial) return partial;
-    throw new Error(aborted ? '流式响应中断。' : '读取流式响应失败：' + String((err && err.message) || err));
+    throw new Error('读取流式响应失败：' + String((err && err.message) || err));
+  } finally {
+    cleanup();
   }
-}
-
-// 中断时尽量把已解析的部分捞回来 —— consumeOpenAIStream 是黑盒拿不到中间态，
-// 所以这里退而求其次：中断就当失败处理，partial 留给未来改进。
-async function salvageParsed(_err) {
-  return null;
 }

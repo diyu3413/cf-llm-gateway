@@ -21,12 +21,18 @@ name = "cf-llm-gateway"
 main = "src/combined.js"
 compatibility_date = "2026-07-01"
 
+# 使用部署该 Worker 的 Cloudflare 账号 Workers AI 模型，无需 API token。
+[ai]
+binding = "AI"
+
 # KV 绑定的变量名必须叫 KV，代码里认的就是这个名字
 [[kv_namespaces]]
 binding = "KV"
 id = "在这里填你创建的 KV 命名空间 ID"
 
-# ---- Agent 专用绑定（纯网关部署用不到，Pages 也不读这些）----
+# ---- D1（Agent 索引；也可在管理台显式选择用量 D1 后端）----
+# 用量优先识别可选 USAGE_DB，其次 DB；仅绑定 DB 不会改变旧 KV 统计后端。
+# Pages 不读本文件，需要在 dashboard 的函数绑定中添加 DB 或 USAGE_DB。
 
 [[d1_databases]]
 binding = "DB"
@@ -59,7 +65,7 @@ enabled = true
 # url = "www.bing.com"
 
 [limits]
-# 合并版最坏情况：网关默认链路 6 + 外部图片视觉辅助 1（最多一次）
-# + agent 单轮工具循环（默认 12 次模型调用 + 少量上游重试）。
-# 留出余量；免费版上限 50。
+# 外部请求硬上限 40；Agent 另有共享预算，实际上游 fallback / 参数兼容重试
+# 与联网工具都逐次计数，不能仅以工具轮数推算最坏子请求数。
+# Cloudflare 免费版外部子请求上限 50，内部存储请求另有平台限制。
 subrequests = 40

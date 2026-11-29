@@ -5,8 +5,9 @@
 // 全部内联进 HTML，后台整页只消耗 1 次 Worker 请求。
 //
 // 断点（移动端以 375px 为基准设计）：
-//   <=840px  侧栏收进模态抽屉，顶栏出现汉堡按钮
-//   <=600px  列表项纵向堆叠、按钮整行、对话框贴边
+//   >840px   左栏 sticky 固定在视口左侧，汉堡按钮隐藏
+//   <=840px  左栏收进模态抽屉，顶栏出现汉堡按钮；关闭抽屉时 rail 置 inert（app.js syncNav）
+//   <=600px  列表项纵向堆叠、按钮整行、对话框贴边（顶栏压到 60px）
 
 import { MD3_TOKENS_CSS } from './tokens.js';
 
@@ -61,10 +62,12 @@ svg.i.sm{width:18px;height:18px;stroke-width:2}
   transition:background-color var(--dur-m) var(--ease-std),box-shadow var(--dur-m) var(--ease-std);
 }
 .topbar .brand{display:flex;align-items:center;gap:8px;font-size:20px;line-height:28px;min-width:0}
-.topbar .brand b{font-weight:500;white-space:nowrap}
+.topbar .brand b{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .topbar .brand .mark{color:var(--md-sys-color-primary);display:flex}
 .topbar .spacer{flex:1;min-width:8px}
-.menubtn{display:none}
+/* 汉堡按钮仅在 >840px 隐藏（左栏常驻）；≤840px 抽屉模式下由下方媒体查询重新显示。
+   必须带上 button.icon 提高特异性：后面 button.icon{display:grid} 的 (0,1,1) 会压过单个类名的 (0,1,0)。 */
+button.icon.menubtn{display:none}
 
 /* ---------- 骨架 ---------- */
 .shell{display:flex;min-height:calc(100vh - 64px)}
@@ -76,6 +79,10 @@ svg.i.sm{width:18px;height:18px;stroke-width:2}
 .rail{
   width:88px;flex:0 0 88px;padding:12px 0;display:flex;flex-direction:column;gap:4px;align-items:center;
   background:var(--md-sys-color-surface);
+  /* 左栏钉在视口左侧：sticky + 高度锁一屏，页面怎么滚都不动，
+     railfoot（夜间模式切换）靠 margin-top:auto 常驻左下角；导航条目过多时栏内自滚。 */
+  position:sticky;top:64px;height:calc(100vh - 64px);align-self:flex-start;
+  overflow-y:auto;overscroll-behavior:contain;
 }
 .drawerhead{display:none}
 .navitem{
@@ -95,8 +102,8 @@ svg.i.sm{width:18px;height:18px;stroke-width:2}
 .navitem:focus-visible .pill::after{opacity:var(--md-state-press)}
 .navitem:hover .pill::after{opacity:var(--md-state-hover)}
 .navitem:active .pill::after{opacity:var(--md-state-press)}
-.navitem[aria-selected=true] .pill{background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
-.navitem[aria-selected=true]{color:var(--md-sys-color-on-surface)}
+.navitem[aria-current=page] .pill{background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
+.navitem[aria-current=page]{color:var(--md-sys-color-on-surface)}
 .navitem .rl{font-size:12px;font-weight:500;line-height:16px;white-space:nowrap}
 .railfoot{
   margin-top:auto;padding-top:10px;width:72px;display:flex;flex-direction:column;align-items:center;
@@ -263,6 +270,29 @@ button.icon.spinning svg{animation:spin 900ms linear infinite;transform-origin:5
   color:var(--md-sys-color-on-surface-variant);animation:fadeIn var(--dur-m) var(--ease-std) both;
 }
 
+/* 模型链：识别信息与主要动作常驻，细节使用原生 disclosure。 */
+.model-title{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px}
+.model-title>.title-s{min-width:0;overflow-wrap:anywhere}
+.model-state{white-space:nowrap}
+.model-context{margin-top:6px;font-variant-numeric:tabular-nums}
+.model-details{margin-top:6px}
+.model-details summary,.field-help summary{cursor:pointer;color:var(--md-sys-color-primary);width:fit-content;padding:6px 0}
+.model-facts{margin:6px 0 10px}
+.model-facts>div{display:flex;gap:10px;margin-top:4px}
+.model-facts dt{flex:0 0 48px;color:var(--md-sys-color-on-surface-variant)}
+.model-facts dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.model-primary,.model-secondary{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
+.field-help{margin-top:6px}
+.field-help p{margin:4px 0 0}
+.field-error{margin-top:6px;font-size:12px;color:var(--md-sys-color-error)}
+.field-error[hidden]{display:none}
+.field input[aria-invalid=true]{border-color:var(--md-sys-color-error)}
+@media(max-width:600px){
+  .list>.model-item .grow{flex:1 1 calc(100% - 44px)}
+  .model-details summary,.field-help summary{min-height:44px;display:list-item;padding:12px 0}
+  .model-item .model-acts{justify-content:space-between;gap:6px}
+}
+
 /* ---------- 表格 ---------- */
 .tablewrap{overflow-x:auto;-webkit-overflow-scrolling:touch;border-radius:var(--md-shape-m);background:var(--md-sys-color-surface-container)}
 table.md{width:100%;border-collapse:collapse;font-size:13px;min-width:420px}
@@ -340,13 +370,15 @@ pre.code{
   border-radius:var(--md-shape-m);padding:14px 16px;word-break:break-all;font-family:"Roboto Mono",ui-monospace,monospace;font-size:13px;
 }
 
-/* ---------- <=840px：侧栏变模态抽屉 ---------- */
+/* ---------- <=840px：左栏收进模态抽屉，汉堡按钮重新显示 ---------- */
 @media(max-width:840px){
-  .menubtn{display:grid}
+  button.icon.menubtn{display:grid}
   body.nav-open .scrim{opacity:1;visibility:visible}
   .rail{
     position:fixed;left:0;top:0;bottom:0;z-index:40;
     width:min(300px,84vw);flex-basis:auto;
+    /* 还原桌面端的 sticky 高度锁：固定抽屉靠 top/bottom 拉满，height 不还原会截短抽屉 */
+    height:auto;align-self:auto;
     padding:12px;gap:2px;align-items:stretch;
     background:var(--md-sys-color-surface-container-low);
     border-radius:0 var(--md-shape-l) var(--md-shape-l) 0;box-shadow:var(--md-elev-3);
@@ -374,7 +406,7 @@ pre.code{
   .navitem:active::after{opacity:var(--md-state-press)}
   .navitem .pill{width:auto;height:auto;background:none!important;border-radius:0}
   .navitem .pill::after{display:none}
-  .navitem[aria-selected=true]{background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
+  .navitem[aria-current=page]{background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
   .navitem .rl{font-size:14px;line-height:20px}
   .railfoot{width:100%;margin-top:auto;padding-top:8px;align-items:stretch}
   .railfoot .navitem{justify-content:flex-start}
@@ -388,7 +420,6 @@ pre.code{
   main{padding:4px 12px 88px}
   .topbar{padding:0 4px;gap:2px;height:60px}
   .topbar .brand{font-size:17px;gap:6px}
-  .topbar .brand .long{display:none}
   .card{padding:16px}
   .head{flex-direction:column;align-items:stretch;gap:10px;margin:12px 0 4px}
   .head .spacer{display:none}
@@ -428,5 +459,12 @@ pre.code{
 @media(max-width:400px){
   .logouttext{display:none}
   button.btn.logout{width:40px;min-width:40px;padding:0}
+}
+/* 紧凑屏幕和触控设备保留可操作的点击区域。 */
+@media(max-width:600px),(pointer:coarse){
+  button.icon{width:44px;height:44px;min-width:44px;flex-shrink:0}
+  button.btn,button.btn.small,a.btn,a.btn.small{min-height:44px}
+  button.btn.small,a.btn.small{height:auto}
+  button.btn.logout,button.btn.icononly{width:44px;min-width:44px}
 }
 `;

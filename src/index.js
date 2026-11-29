@@ -6,31 +6,48 @@
 //  - /robots.txt 和 /favicon.ico 给极短响应，不落到业务逻辑。
 //  - 首页伪装的回源结果走边缘缓存，重复访问基本不用醒 Worker。
 //  - /v1/models 带 Cache-Control，客户端一分钟内不会反复来问。
-//  - 上游调用是子请求，Cloudflare 不计入请求数，所以故障转移本身不花额度。
+//  - 故障转移不会增加本次客户端入口数，但可能发出更多 HTTP 子请求或 Workers AI 调用。
 
-import { jsonResponse, htmlResponse, apiError, preflight, CORS_HEADERS } from './lib/http.js';
+import { jsonResponse, htmlResponse, apiError, gatewayServerError, publicErrorResponse, GatewayRequestBodyError, preflight, CORS_HEADERS } from './lib/http.js';
 import { handleAdminApi } from './routes/admin.js';
-import { handleOpenAI, isOpenAiPath } from './routes/openai.js';
-import { handleAnthropic, isAnthropicPath } from './routes/anthropic.js';
+import { handleOpenAI } from './routes/openai.js';
+import { handleAnthropic } from './routes/anthropic.js';
 import { renderAdminPage, renderLanding } from './ui/html.js';
 import { hasKv } from './lib/config.js';
 import { disguiseTarget, serveDisguise, neutralNotFound } from './lib/disguise.js';
+import { matchPublicEndpoint } from './lib/public-endpoints.js';
+import { beginGatewayRequest, publicTrafficResponse } from './lib/gateway-traffic.js';
 
 export default {
   async fetch(request, env, ctx) {
+    const traffic = beginGatewayRequest();
+    let endpoint;
     try {
-      return await route(request, env, ctx);
+      const url = new URL(request.url);
+      const path = url.pathname.replace(/\/+$/, '') || '/';
+      endpoint = matchPublicEndpoint(path);
+      const res = await route(request, env, ctx, url, path, endpoint, traffic);
+      return endpoint ? publicTrafficResponse(res, traffic) : res;
     } catch (err) {
-      const message = (err && err.message) || String(err);
-      if (!env || env.SILENCE_ERRORS !== '1') console.error('gateway error:', message);
-      const res = apiError(500, '网关内部错误：' + message, 'server_error');
+      const protocol = endpoint?.protocol;
+      let res;
+      if (endpoint && err instanceof GatewayRequestBodyError) {
+        res = publicErrorResponse(protocol, err.status, err.message, 'invalid_request_error', err.code);
+      } else if (endpoint && err?.status === 503 && ['config_read_failed', 'keys_read_failed'].includes(err.code)) {
+        const message = err.code === 'config_read_failed' ? '无法读取网关配置，请稍后重试。' : '无法读取 API 密钥列表，请稍后重试。';
+        res = publicErrorResponse(protocol, 503, message, 'storage_error', err.code);
+      } else if (!endpoint && [400, 409, 413, 503].includes(err?.status) && err?.code) {
+        res = apiError(err.status, err.message, err.status === 503 ? 'storage_error' : 'invalid_request_error', err.code);
+      } else {
+        res = gatewayServerError(err, env, protocol);
+      }
       // 管理台路径的任何响应（包括 500）都不带 CORS，理由见 withoutCors。
       try {
         if (new URL(request.url).pathname.startsWith('/admin')) return withoutCors(res);
       } catch {
         /* URL 解析不了就按普通响应给 */
       }
-      return res;
+      return endpoint ? publicTrafficResponse(res, traffic) : res;
     }
   },
 };
@@ -45,10 +62,7 @@ function withoutCors(res) {
   return new Response(res.body, { status: res.status, headers });
 }
 
-async function route(request, env, ctx) {
-  const url = new URL(request.url);
-  const path = url.pathname.replace(/\/+$/, '') || '/';
-
+async function route(request, env, ctx, url, path, endpoint, traffic) {
   if (request.method === 'OPTIONS') {
     // 管理台不接受跨域预检，返回体保持干净。
     if (path === '/admin' || path.startsWith('/admin/')) return new Response(null, { status: 204 });
@@ -74,12 +88,13 @@ async function route(request, env, ctx) {
     return withoutCors(htmlResponse(renderAdminPage()));
   }
 
-  if (isAnthropicPath(path)) {
-    return handleAnthropic(request, env, ctx, new URL(url.origin + path + url.search));
-  }
-
-  if (isOpenAiPath(path)) {
-    return handleOpenAI(request, env, ctx, new URL(url.origin + path + url.search));
+  if (endpoint) {
+    if (request.method !== endpoint.method) {
+      return publicErrorResponse(endpoint.protocol, 405, '该接口只接受 ' + endpoint.method + '。', 'invalid_request_error', 'method_not_allowed',
+        { headers: { Allow: endpoint.method + ', OPTIONS', 'Access-Control-Expose-Headers': 'Allow' } });
+    }
+    return endpoint.protocol === 'anthropic' ? handleAnthropic(request, env, ctx, endpoint, traffic)
+      : handleOpenAI(request, env, ctx, endpoint, path, traffic);
   }
 
   // 首页伪装：环境变量 url 指向哪个站点，根路径就显示那个站点的首页。
@@ -96,5 +111,5 @@ async function route(request, env, ctx) {
     return neutralNotFound();
   }
 
-  return apiError(404, '没有这个路径：' + path + '。OpenAI 接口在 /v1/chat/completions，Anthropic 接口在 /v1/messages，控制台在 /admin。', 'invalid_request_error', 'not_found');
+  return apiError(404, '没有这个路径：' + path + '。OpenAI 接口在 /v1/chat/completions 或 /v1/responses，Anthropic 接口在 /v1/messages，控制台在 /admin。', 'invalid_request_error', 'not_found');
 }

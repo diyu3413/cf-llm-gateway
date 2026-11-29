@@ -5,12 +5,14 @@
 
 import { loadConfig } from '../../lib/config.js';
 
+export function supportsSessionModels(env) { return Boolean(env.KV); }
+
 export async function agentFeatures(env) {
-  if (!env.KV) return { embedded: false, models: [], defaultModel: '' };
+  if (!supportsSessionModels(env)) return { embedded: false, models: [], defaultModel: '' };
   const config = await loadConfig(env);
   const models = config.models
     .filter((m) => m.enabled !== false)
-    .map((m) => ({ id: m.alias, kind: m.kind || 'chat' }));
+    .map((m) => ({ id: m.alias, kind: m.kind || 'chat', contextWindow: m.contextWindow || 128000, contextWindowSource: m.contextWindowSource || 'default' }));
   const def = config.models.find((m) => m.id === config.defaultModel);
   return { embedded: true, models, defaultModel: def ? def.alias : 'auto' };
 }

@@ -52,6 +52,7 @@ export function normalizeWorkspacePath(input) {
     parts.push(seg);
   }
   if (!parts.length) throw new Error('路径不能为空');
+  if (parts[0] === '__agent_internal__') throw new Error('路径为工作区内部保留空间');
   return parts.join('/');
 }
 

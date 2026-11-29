@@ -13,6 +13,9 @@ function check(name, condition) { assert.ok(condition, name); pass++; console.lo
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json', 'x-mock': 'responses' } });
 const message = (text) => ({ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] });
 const functionItem = (id = 'call_1', name = 'lookup', args = '{"q":"中文"}') => ({ type: 'function_call', id: 'fc_' + id, call_id: id, name, arguments: args, status: 'completed' });
+const reasoningItem = () => ({ type: 'reasoning', id: 'r1',
+  summary: [{ type: 'summary_text', text: '思考中' }],
+  content: [{ type: 'reasoning_text', text: '草稿' }] });
 const result = (output = [message('你好')], extra = {}) => ({ id: 'resp_local', object: 'response', created_at: 123, model: 'responses-model', status: 'completed', output,
   usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18, input_tokens_details: { cached_tokens: 3 }, output_tokens_details: { reasoning_tokens: 2 } }, ...extra });
 const event = (type, data = {}) => ({ type, ...data });
@@ -202,6 +205,11 @@ try {
   check('failed/error 保留错误不是成功 completion', responsesToChat(result([], { status: 'failed', error: { message: 'broken', code: 'bad' } })).error.code === 'bad');
   const refusal = responsesToChat(result([{ ...message(''), content: [{ type: 'refusal', refusal: 'no' }] }]));
   check('拒绝信息保留 refusal', refusal.choices[0].message.refusal === 'no');
+  const reasoningJson = responsesToChat(result([reasoningItem(), message('答案')]));
+  check('非流式 reasoning 输出项映射 message.reasoning_content',
+    reasoningJson.choices[0].message.reasoning_content === '思考中草稿' && reasoningJson.choices[0].message.content === '答案');
+  const plainJson = responsesToChat(result([message('答案')]));
+  check('无思考输出时不带 reasoning_content 字段', !('reasoning_content' in plainJson.choices[0].message));
   for (const options of [{}, { fragmented: true }, { fragmented: true, crlf: true, multiline: true }]) {
     const raw = await new Response(streamResponsesToChat(eventStream(completedEvents(), options))).text();
     const chunks = raw.split('\n').filter((s) => s.startsWith('data: {')).map((s) => JSON.parse(s.slice(6)));
@@ -215,6 +223,19 @@ try {
   const doneOnly = [event('response.output_item.done', { output_index: 0, item: functionItem() }), event('response.completed', { response: result([functionItem()]) })];
   const fallback = await consumeOpenAIStream(streamResponsesToChat(eventStream(doneOnly)));
   check('done-only 工具恢复完整参数', fallback.toolCalls[0].function.arguments === '{"q":"中文"}');
+  const reasoningEvents = [
+    event('response.created', { response: result([], { status: 'in_progress', usage: null }) }),
+    event('response.output_item.added', { output_index: 0, item: { type: 'reasoning', id: 'r1' } }),
+    event('response.reasoning_summary_text.delta', { output_index: 0, summary_index: 0, delta: '思考' }),
+    event('response.reasoning_summary_text.delta', { output_index: 0, summary_index: 0, delta: '中' }),
+    event('response.reasoning_text.delta', { output_index: 0, content_index: 0, delta: '草稿' }),
+    event('response.reasoning_text.done', { output_index: 0, content_index: 0, text: '草稿文本' }),
+    event('response.output_text.delta', { output_index: 1, delta: '答案' }),
+    event('response.completed', { response: result([reasoningItem(), message('答案')]) }),
+  ];
+  const reasonParsed = await consumeOpenAIStream(streamResponsesToChat(eventStream(reasoningEvents)));
+  check('reasoning 增量/done 映射 reasoning_content 且正文不受影响',
+    reasonParsed.reasoning === '思考中草稿文本' && reasonParsed.content === '答案' && reasonParsed.finishReason === 'stop');
   const lateMetadata = [event('response.function_call_arguments.delta', { output_index: 0, delta: '{"q":"中文"}' }), ...doneOnly];
   check('tool metadata 延迟时缓冲参数不丢/不重复', (await consumeOpenAIStream(streamResponsesToChat(eventStream(lateMetadata)))).toolCalls[0].function.arguments === '{"q":"中文"}');
   const incomplete = await consumeOpenAIStream(streamResponsesToChat(eventStream([event('response.incomplete', { response: result([message('short')], { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }) })])));
@@ -371,7 +392,7 @@ try {
   const upstreamError = '{"error":{"message":"unsupported model","type":"invalid_request_error","code":"bad_model"}}';
   mock = () => new Response(upstreamError, { status: 400 });
   res = await call('/v1/chat/completions', chat); const bridgedError = await res.json();
-  check('上游 400 保留既有 403/details 包装', res.status === 403 && bridgedError.error.code === 'all_failed' && bridgedError.error.details[0].status === 400 && bridgedError.error.details[0].error === upstreamError);
+  check('上游 400 保留状态但脱敏原始错误体', res.status === 403 && bridgedError.error.code === 'all_failed' && bridgedError.error.details[0].status === 400 && bridgedError.error.details[0].error === '上游 HTTP 400' && !JSON.stringify(bridgedError).includes('unsupported model'));
   await admin('providers/save', { provider: { ...provider, protocol: 'chat' } });
   mock = (r) => r.url.endsWith('/models') ? json({ data: [{ id: 'responses-model' }] }) : json({ model: 'responses-model', choices: [{ message: { role: 'assistant', content: 'pong' } }] });
   const chatProbe = await admin('models/test', { id: model.id }); req = requests.at(-1);
@@ -425,7 +446,7 @@ try {
   check('Anthropic 中途 error 发 event:error 不 message_stop', raw.includes('event: error') && raw.includes('stream quota') && !raw.includes('event: message_stop'));
   mock = () => new Response(eventStream([event('error', { message: 'first error' })]), { headers: { 'content-type': 'text/event-stream' } });
   res = await call('/v1/chat/completions', { ...chat, stream: true }); payload = await res.json();
-  check('Responses 首块 error 仍由 peek 判为失败', res.status === 403 && payload.error.details[0].error.includes('first error'));
+  check('Responses 首块 error 判失败且不暴露错误体', res.status === 403 && payload.error.details[0].status === 200 && !JSON.stringify(payload).includes('first error'));
 
   console.log('\n[Responses: actual embedded Agent channel]');
   const agentConfig = { providers: [{ id: 'p', name: 'Local', baseUrl: 'https://responses-only.test/v1', apiKey: 'fake', protocol: 'responses' }], models: [{ id: 'm', providerId: 'p', model: 'responses-model', alias: 'local-agent', kind: 'chat', enabled: true }], defaultModel: 'm', settings: { ...DEFAULT_SETTINGS, cooldownSeconds: 0, upstreamClientProfile: 'codex' } };
@@ -436,8 +457,8 @@ try {
   check('内嵌 Agent 实际 /responses + tools 扁平 + 指纹', requests.at(-1).url.endsWith('/responses') && requests.at(-1).body.tools[0].name === 'lookup' && requests.at(-1).headers.get('originator') === 'codex_cli_rs');
   const agentReplay = await buildFetchChat(agentEnv, { model: 'local-agent' })({ messages: toolHistory.messages, tools: toolHistory.tools });
   check('内嵌 Agent 工具多轮历史通过严格上游，正文/工具/usage 正常', agentReplay.content === '你好' && agentReplay.toolCalls[0].id === 'call_1' && agentReplay.usage.prompt === 11 && JSON.stringify(requests.at(-1).body.input) === JSON.stringify(mappedTools));
-  mock = () => new Response(eventStream([event('response.created', { response: result([]) }), event('error', { message: 'agent stream error' })], { perEvent: true }), { headers: { 'content-type': 'text/event-stream' } });
+  mock = () => new Response(eventStream([event('response.created', { response: result([]) }), event('response.output_text.delta', { delta: 'partial' }), event('error', { message: 'agent stream error' })], { perEvent: true }), { headers: { 'content-type': 'text/event-stream' } });
   const agentError = await buildFetchChat(agentEnv, { model: 'local-agent' })({ messages: chat.messages });
-  check('内嵌 Agent 中途 error 可见供现有重试识别', agentError.error.includes('agent stream error') && !agentError.finishReason);
+  check('内嵌 Agent 中途 error 可见供现有重试识别', agentError.content === 'partial' && agentError.error.includes('agent stream error') && !agentError.finishReason);
   console.log('\nResponses bridge: ' + pass + ' passed, 0 failed\n');
 } finally { globalThis.fetch = realFetch; invalidateCaches(); clearAllFailures(); }

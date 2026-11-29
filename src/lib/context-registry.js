@@ -63,9 +63,12 @@ export function createContextRegistryReader() {
       lastAttempt = Date.now();
       const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 6000);
       try {
-        const res = await fetch(REGISTRY_URL, { redirect: 'error', signal: controller.signal, headers: etag ? { 'If-None-Match': etag } : {} });
+        const res = await fetch(REGISTRY_URL, { redirect: 'manual', signal: controller.signal, headers: etag ? { 'If-None-Match': etag } : {} });
         if (res.status !== 304 || !index) {
-          if (!res.ok) throw new Error('目录不可用');
+          if (!res.ok) {
+            res.body?.cancel().catch(() => {});
+            throw new Error('目录不可用');
+          }
           const text = await readBoundedResponse(res, { limitBytes: 16 * 1024 * 1024, timeoutMs: 6000 });
           index = indexContextRegistry(JSON.parse(text));
           etag = res.headers.get('etag');

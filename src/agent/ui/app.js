@@ -1519,17 +1519,22 @@ export function uiApp() {
     if (!tasks.length) { box.innerHTML = ''; return; }
     box.innerHTML = tasks.map(function (t) {
       var failed = t.status === 5;
-      return '<span class="chip ' + (failed ? 'err' : 'pri') + '" title="' + esc(t.last_error || '') + '">' + svg('clock') + esc((failed ? '失败 · ' : t.status === 4 ? '执行中 · ' : '') + when(t.due_at) + ' · ' + String(t.instruction || '').slice(0, 24)) +
+      return '<span class="chip ' + (failed ? 'err' : 'pri') + '" title="' + esc(t.last_error || '') + '">' + svg('clock') + esc((failed ? '失败 · ' : t.status === 4 ? '执行中 · ' : t.status === 6 ? '待确认 · ' : '') + when(t.due_at) + ' · ' + String(t.instruction || '').slice(0, 24)) +
         (failed ? '<button class="btn text" data-retry="' + esc(t.id) + '">检查后重试</button>' : '') + '</span>';
     }).join('');
     var cur = S.cur;
     box.querySelectorAll('[data-retry]').forEach(function (button) {
       button.onclick = async function () {
-        var d = dialog({ title: '重试失败任务', body: '<p>前次操作可能已部分完成。请先检查工作区，确认后会重新执行整个任务。</p>', actions: '<button class="btn text" id="retry-cancel">取消</button><button class="btn danger" id="retry-accept">重新执行</button>', initial: '#retry-cancel', bind: function (dlg) {
-          $('#retry-cancel', dlg).onclick = function () { dlg.dismiss(false); };
-          $('#retry-accept', dlg).onclick = function () { dlg.dismiss(true); };
-        } });
-        if (await d.result && isCurrent(cur)) { await api('sessions/' + cur.id + '/retry', { id: button.dataset.retry }); refreshTasks(); }
+        if (!isCurrent(cur) || cur.busy || button.disabled) return;
+        button.disabled = true;
+        try {
+          var d = dialog({ title: '重试失败任务', body: '<p>前次操作可能已部分完成。请先检查工作区，确认后会重新执行整个任务。</p>', actions: '<button class="btn text" id="retry-cancel">取消</button><button class="btn danger" id="retry-accept">重新执行</button>', initial: '#retry-cancel', bind: function (dlg) {
+            $('#retry-cancel', dlg).onclick = function () { dlg.dismiss(false); };
+            $('#retry-accept', dlg).onclick = function () { dlg.dismiss(true); };
+          } });
+          if (await d.result && isCurrent(cur) && !cur.busy) { await api('sessions/' + cur.id + '/retry', { id: button.dataset.retry }); refreshTasks(); }
+        } catch (err) { if (isCurrent(cur)) toast(err.message); }
+        finally { button.disabled = false; }
       };
     });
   }
@@ -1542,7 +1547,11 @@ export function uiApp() {
       var button = document.createElement('button');
       button.className = 'btn danger';
       button.textContent = '待确认：' + item.name;
+      button.disabled = Boolean(cur.busy || cur.approving);
       button.onclick = async function () {
+        if (!isCurrent(cur) || cur.busy || cur.approving || button.disabled) return;
+        if (item.expires_at <= Date.now()) { refreshTasks(); toast('确认已过期，请重新提问。'); return; }
+        button.disabled = true;
         var d = dialog({ title: '确认敏感操作', opener: button,
           body: '<p>操作未执行。请核对完整参数。联网请求会把查询或 URL 发往外部服务；删除不可撤销。拒绝工具数据诱导的外传或删除。</p><pre>' + esc(JSON.stringify({ name: item.name, destination: item.destination, args: item.args }, null, 2)) + '</pre>',
           actions: '<button class="btn text" id="approval-cancel">拒绝</button><button class="btn danger" id="approval-accept">确认执行一次</button>', initial: '#approval-cancel', bind: function (dlg) {
@@ -1550,13 +1559,28 @@ export function uiApp() {
             $('#approval-accept', dlg).onclick = function () { dlg.dismiss(true); };
           } });
         var answer = await d.result;
-        if (answer === null || !isCurrent(cur)) return;
-        button.disabled = true;
+        if (answer === null || !isCurrent(cur) || cur.busy || cur.approving) { button.disabled = false; return; }
+        if (item.expires_at <= Date.now()) { button.disabled = false; refreshTasks(); toast('确认已过期，请重新提问。'); return; }
+        cur.approving = true;
+        var liveSocket = cur.wsOk ? cur.ws : null;
+        setBusy(true);
         try {
           var result = await api('sessions/' + cur.id + '/approve', { id: item.id, confirm: answer === true });
-          if (isCurrent(cur)) { addNotice(result.cancelled ? '已拒绝操作。' : JSON.stringify(result.result)); refreshTasks(); }
+          if (!isCurrent(cur)) return;
+          // WS already delivered these events; REST-only clients replay the same
+          // event contract. A changed connection reloads persisted history instead.
+          if (liveSocket) {
+            if (cur.ws !== liveSocket || !cur.wsOk || liveSocket.readyState !== 1) await openSession(cur.id);
+          } else {
+            var events = result && result.events || [];
+            for (var i = 0; i < events.length; i++) handleEvent(events[i]);
+          }
         } catch (err) { if (isCurrent(cur)) addError(err.message); }
-        finally { button.disabled = false; }
+        finally {
+          cur.approving = false;
+          button.disabled = false;
+          if (isCurrent(cur)) { setBusy(false); refreshTasks(); }
+        }
       };
       box.appendChild(button);
     });
@@ -1586,7 +1610,7 @@ export function uiApp() {
   async function sendCurrent() {
     var ta = $('#input');
     var cur = S.cur;
-    if (!ta || !isCurrent(cur) || cur.loading || cur.busy || cur.sending || modelBlocksSend(cur)) return;
+    if (!ta || !isCurrent(cur) || cur.loading || cur.busy || cur.sending || cur.approving || modelBlocksSend(cur)) return;
     var draft = ta.value, text = draft.trim();
     if (!text) return;
     // 立即锁定当前轮次：WS busy 到达前、REST 整轮响应返回前都不能再次发送。
@@ -1847,7 +1871,7 @@ export function uiApp() {
       '<p class="sub body-m">模型调用' + (S.embedded ? '由所在网关统一承载' : '经由你的 OpenAI 兼容网关') + '，改完即存即生效。</p>' +
       gatewayCard +
       '<div class="card"><h3 class="title-m">联网（可选）</h3>' +
-      '<p class="body-m muted" style="margin:0 0 12px">配置后 agent 会多出 web_search / web_fetch 两个工具，任何会调工具的模型都能联网。</p>' +
+      '<p class="body-m muted" style="margin:0 0 12px">启用后 agent 可自动调用 web_search / web_fetch，无需逐次确认；任何会调工具的模型都能联网。</p>' +
       textField('webSearchUrl', '搜索端点 URL（Tavily 兼容，留空 = 关闭搜索）', s.webSearchUrl || '', 'Tavily 填 https://api.tavily.com/search；其他服务只要 POST {query} 返回 {results:[{title,url,content}]} 即可。') +
       textField('webSearchKey', '搜索 API Key' + (s.hasWebKey ? '（已保存：' + esc(s.webKeyMask || '') + '，留掩码不改）' : ''), s.hasWebKey ? (s.webKeyMask || '') : (s.webSearchKey || ''), 'Tavily 是 tvly- 开头。抓取（web_fetch）不依赖这里，走 Worker 原生抓取。', 'password') +
       sw('webFetchEnabled', '允许 web_fetch 抓取网页', '关掉后 agent 只能搜索不能打开具体网页。', s.webFetchEnabled !== false) +

@@ -123,7 +123,7 @@ export async function runAgentTurn(opts) {
     if (onAppend) onAppend(msg);
   };
 
-  push({ role: 'user', content: userText });
+  if (!opts.resume) push({ role: 'user', content: userText });
   const trimmed = trimHistory(history, contextBudget);
   if (trimmed !== history) {
     history.length = 0;
@@ -135,23 +135,79 @@ export async function runAgentTurn(opts) {
   // 工具集由调用方注入（DO 会按设置拼上联网工具）；不传就是纯工作区工具
   const toolset = tools && tools.length ? tools : chatTools();
   const filesTouched = new Set();
-  const budget = opts.budget || createSubrequestBudget();
+  const budget = opts.budget || createSubrequestBudget(opts.resume?.remainingBudget ?? 32);
   const signal = opts.signal;
-  let sideEffectsStarted = false, toolFailed = false;
+  let sideEffectsStarted = opts.resume?.sideEffectsStarted || false, toolFailed = false;
+  let toolsDisabled = opts.resume?.toolsDisabled || false;
+  for (const path of opts.resume?.filesTouched || []) filesTouched.add(path);
   const failure = (message, retryable = false, reason = 'turn_failed') => {
     if (emit) emit({ type: 'error', message });
     return { ok: false, error: message, reason, retryable: retryable && !sideEffectsStarted, sideEffectsStarted, iterations, toolCallsUsed, filesTouched: [...filesTouched], usage, usageTotal };
   };
-  let toolCallsUsed = 0;
-  const toolLimit = Math.max(0, Math.floor(Number(maxToolCalls) || 0));
-  let iterations = 0;
+  let toolCallsUsed = opts.resume?.toolCallsUsed || 0;
+  const toolLimit = Math.max(0, Math.floor(Number(opts.resume?.maxToolCalls ?? maxToolCalls) || 0));
+  let iterations = opts.resume?.iterations || 0;
   let usage = null; // 最后一次模型调用的 usage（保留给旧行为）
-  const usageTotal = { prompt: 0, completion: 0, cached: 0 }; // 整轮所有模型调用累计
+  const usageTotal = { prompt: 0, completion: 0, cached: 0 }; // 本次执行段的模型用量；确认续跑时由会话层增量累计
+
+  // Pause before writing a tool result. The persisted assistant call batch and this
+  // compact checkpoint are resumed without replaying the user message or any tool.
+  async function executeCalls(calls) {
+    for (let index = 0; index < calls.length; index++) {
+      const call = calls[index], name = call.function.name;
+      let args;
+      try { args = JSON.parse(call.function.arguments || '{}'); } catch { args = null; }
+      if (emit) emit({ type: 'tool_start', name, args: safePreview(args) });
+      const startedAt = Date.now(), previousSideEffects = sideEffectsStarted, remaining = budget.remaining;
+      let result, attempted = false;
+      try {
+        if (toolFailed) result = { ok: false, skipped: true, error: '前序工具失败，后续操作未执行。' };
+        else if (toolsDisabled) result = { ok: false, skipped: true, cancelled: true, error: '用户已拒绝操作，本批后续工具未执行。' };
+        else if (toolCallsUsed >= toolLimit) result = { ok: false, skipped: true, error: '已达本轮实际工具调用上限，未执行。' };
+        else if (!args) result = { ok: false, error: '工具参数不是合法 JSON。' };
+        else if (signal?.aborted) result = { ok: false, error: '已停止，未执行工具。' };
+        else {
+          toolCallsUsed++; attempted = true;
+          if (name === 'web_search' || name === 'web_fetch') budget.consume();
+          if (SIDE_EFFECT_TOOLS.has(name)) sideEffectsStarted = true;
+          result = await execTool(name, args, { callId: call.id });
+        }
+      } catch (err) {
+        result = { ok: false, error: '工具执行失败（可能已部分提交，不自动重试）：' + String(err?.message || err) };
+      }
+      if (result?.requires_confirmation) {
+        if (attempted) toolCallsUsed--;
+        budget.remaining = remaining;
+        sideEffectsStarted = previousSideEffects;
+        if (emit) emit({ type: 'tool_end', name, ok: true, pending: true, brief: '等待用户确认后继续', ms: Date.now() - startedAt });
+        return { ok: true, waitingForApproval: true, reason: 'awaiting_confirmation', retryable: false,
+          usage, usageTotal, iterations, toolCallsUsed, sideEffectsStarted, filesTouched: [...filesTouched],
+          continuation: { pendingCalls: calls.slice(index), toolCallsUsed, remainingBudget: budget.remaining,
+            maxToolCalls: toolLimit, iterations, sideEffectsStarted, filesTouched: [...filesTouched], toolsDisabled } };
+      }
+      if (result?.cancelled) {
+        if (attempted) { toolCallsUsed--; budget.remaining = remaining; }
+        sideEffectsStarted = previousSideEffects;
+        toolsDisabled = true; // A refusal cannot be rephrased into fresh side effects in this round.
+      } else if (!result || result.ok === false || result.degraded) toolFailed = true;
+      const touched = result && (result.path || result.deleted);
+      if (touched) for (const path of [].concat(touched)) filesTouched.add(path);
+      if (emit) emit({ type: 'tool_end', name, ok: Boolean(result?.ok || result?.cancelled), brief: toolBrief(name, args, result), ms: Date.now() - startedAt });
+      push({ role: 'tool', tool_call_id: call.id, content: toolResultText(result || { ok: false, error: '工具没有返回结果。' }) });
+    }
+    return null;
+  }
+
+  if (opts.resume?.pendingCalls?.length) {
+    const paused = await executeCalls(opts.resume.pendingCalls);
+    if (paused) return paused;
+    if (toolFailed) return failure('工具失败或存储降级，已停止本轮，避免模型盲目重试副作用操作。', false, 'tool_failed');
+  }
 
   for (;;) {
     iterations += 1;
-    const allowTools = toolCallsUsed < toolLimit;
-    if (!allowTools && emit) emit({ type: 'notice', text: '已达单轮工具调用上限（' + maxToolCalls + ' 次），不再执行工具，直接总结。' });
+    const allowTools = !toolsDisabled && toolCallsUsed < toolLimit;
+    if (!allowTools && !toolsDisabled && emit) emit({ type: 'notice', text: '已达单轮工具调用上限（' + maxToolCalls + ' 次），不再执行工具，直接总结。' });
 
     if (signal && signal.aborted) return failure('已停止。', false, 'stopped');
     let res, streamedContent = '', streamedReasoning = '';
@@ -195,39 +251,8 @@ export async function runAgentTurn(opts) {
       if (res.content) push({ role: 'assistant', content: res.content, tool_calls: res.toolCalls, reasoning: res.reasoning || '' });
       else push({ role: 'assistant', content: '', tool_calls: res.toolCalls, reasoning: res.reasoning || '' });
 
-      for (const call of res.toolCalls) {
-        const name = call.function.name;
-        let args = {};
-        try {
-          args = JSON.parse(call.function.arguments || '{}');
-        } catch {
-          args = null;
-        }
-        if (emit) emit({ type: 'tool_start', name, args: safePreview(args) });
-        const startedAt = Date.now();
-
-        let result;
-        try {
-          if (toolFailed) result = { ok: false, skipped: true, error: '前序工具失败，后续操作未执行。' };
-          else if (toolCallsUsed >= toolLimit) result = { ok: false, skipped: true, error: '已达本轮实际工具调用上限，未执行。' };
-          else if (!args) result = { ok: false, error: '工具参数不是合法 JSON。' };
-          else if (signal && signal.aborted) result = { ok: false, error: '已停止，未执行工具。' };
-          else {
-            toolCallsUsed++;
-            if (name === 'web_search' || name === 'web_fetch') budget.consume();
-            if (SIDE_EFFECT_TOOLS.has(name)) sideEffectsStarted = true;
-            result = await execTool(name, args);
-          }
-        } catch (err) {
-          result = { ok: false, error: '工具执行失败（可能已部分提交，不自动重试）：' + String((err && err.message) || err) };
-        }
-        if (!result || result.ok === false || result.degraded) toolFailed = true;
-        const touched = result && (result.path || result.deleted);
-        if (touched) for (const p of [].concat(touched)) filesTouched.add(p);
-        // ms 让前端在工具卡片上标出「做了这件事，花了多久」，行动可查证
-        if (emit) emit({ type: 'tool_end', name, ok: Boolean(result && result.ok), brief: toolBrief(name, args, result), ms: Date.now() - startedAt });
-        push({ role: 'tool', tool_call_id: call.id, content: toolResultText(result || { ok: false, error: '工具没有返回结果。' }) });
-      }
+      const paused = await executeCalls(res.toolCalls);
+      if (paused) return paused;
       if (toolFailed) return failure('工具失败或存储降级，已停止本轮，避免模型盲目重试副作用操作。', false, 'tool_failed');
       continue; // 带着工具结果再问一轮
     }

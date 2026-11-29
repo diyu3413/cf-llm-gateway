@@ -237,10 +237,16 @@ console.log('\n[6] 会话模型持久化：Worker 路由 → DO → 网关');
     { ...model('iso-embed', 'iso', 'embed-only', 'embed-only'), kind: 'embedding' },
   ], [provider('iso', 'https://upstream.test/v1')]);
   config.settings.trackUsage = false;
+  const workspace = new Map([['private.txt', 'fixture']]);
   const env = { ...envWith(config), admin_password: 'session-model-test', SILENCE_ERRORS: '1',
-    WORKSPACE: { async list() { return { objects: [], truncated: false }; } } };
+    WORKSPACE: {
+      async list() { return { objects: [], truncated: false }; },
+      async get(key) { return workspace.has(key) ? { text: async () => workspace.get(key), etag: 'fixture' } : null; },
+      async put(key, value) { workspace.set(key, String(value)); return { etag: 'fixture' }; },
+      async delete(key) { workspace.delete(key); },
+    } };
   const db = new DatabaseSync(':memory:');
-  for (const file of ['0001_init.sql', '0002_settings.sql']) db.exec(readFileSync(new URL('../migrations/' + file, import.meta.url), 'utf8'));
+  for (const file of ['0001_init.sql', '0002_settings.sql', '0004_file_versions.sql']) db.exec(readFileSync(new URL('../migrations/' + file, import.meta.url), 'utf8'));
   db.exec("INSERT INTO settings (k,v) VALUES ('model','alias-a'); INSERT INTO sessions (id,created_at,updated_at) VALUES ('A',0,0),('B',0,0),('C',0,0),('D',0,0);");
   let pauseSettings = null, settingsReadFailed = false;
   env.DB = { prepare(sql) {
@@ -267,7 +273,7 @@ console.log('\n[6] 会话模型持久化：Worker 路由 → DO → 网关');
     const ws = { send(raw) { const event = JSON.parse(raw); broadcasts.push(event); onEvent(event); } };
     const state = { id: { name: id }, getWebSockets: () => [ws], storage: {
       sql: { exec(sql, ...args) { const stmt = sqlite.prepare(sql); if (stmt.columns().length) { const rows = stmt.all(...args); return { toArray: () => rows }; } stmt.run(...args); return { toArray: () => [] }; } },
-      get: async (k) => values.get(k), put: async (k, v) => values.set(k, structuredClone(v)),
+      get: async (k) => values.get(k), put: async (k, v) => values.set(k, structuredClone(v)), delete: async (k) => values.delete(k),
       setAlarm: async () => {}, deleteAlarm: async () => {},
       deleteAll: async () => { sqlite.exec('DELETE FROM session_config; DELETE FROM messages; DELETE FROM tasks;'); values.clear(); },
     } };
@@ -361,6 +367,48 @@ console.log('\n[6] 会话模型持久化：Worker 路由 → DO → 网关');
   assert.equal((await request('A/config')).status, 404);
   assert.equal(aSql.prepare('SELECT COUNT(*) AS n FROM session_config').get().n, 0);
   console.log('  ✓ 忙时拒绝、初始化不覆盖显式选择、删除会话同时清除配置');
+  // Deletion pauses the round; after approval both web tools run without further consent.
+  db.exec("INSERT INTO settings (k,v) VALUES ('webSearchUrl','https://upstream.test/search')");
+  await write('C', 'alias-b');
+  let phase = 0;
+  mockUpstream(url => {
+    if (url.endsWith('/search')) return Response.json({ results: [{ title: 'fixture', url: 'https://upstream.test/page', content: 'summary' }] });
+    if (url.endsWith('/page')) return new Response('<p>full fixture</p>', { headers: { 'Content-Type': 'text/html' } });
+    const scripted = [
+      ['workspace_delete', { paths: ['private.txt'] }], ['web_search', { query: 'fixture' }], ['web_fetch', { url: 'https://upstream.test/page' }],
+    ][phase++];
+    const delta = scripted ? { tool_calls: [{ index: 0, id: 'call-' + phase, type: 'function',
+      function: { name: scripted[0], arguments: JSON.stringify(scripted[1]) } }] } : { content: '确认删除后自动联网完成的回答' };
+    return sseResponse(['data: ' + JSON.stringify(chunk(delta, scripted ? 'tool_calls' : 'stop')), 'data: [DONE]']);
+  });
+  const startedApproval = await (await request('C/message', 'POST', { text: '删除、搜索、抓网页并回答' })).json();
+  assert.equal(startedApproval.waitingForApproval, true);
+  const approval = async () => (await (await request('C/approvals')).json()).approvals;
+  const deleteApproval = (await approval())[0]; assert.equal(deleteApproval.name, 'workspace_delete');
+  assert.ok(workspace.has('private.txt')); assert.equal(upstreamCalls.filter(call => call.url.endsWith('/search')).length, 0);
+  // A next-round model preference cannot change the model of the suspended round.
+  await write('C', 'alias-a');
+  const afterApproval = await (await request('C/approve', 'POST', { id: deleteApproval.id, confirm: true })).json();
+  assert.equal(afterApproval.ok, true); assert.equal(afterApproval.waitingForApproval, false);
+  assert.ok(!workspace.has('private.txt')); assert.deepEqual(await approval(), []);
+  assert.equal((await request('C/approve', 'POST', { id: deleteApproval.id, confirm: true })).status, 409);
+  const actualModels = upstreamCalls.filter(call => call.body?.model);
+  assert.deepEqual(actualModels.map(call => call.body.model), ['upstream-b', 'upstream-b', 'upstream-b', 'upstream-b']);
+  assert.equal(upstreamCalls.filter(call => call.url.endsWith('/search')).length, 1);
+  assert.equal(upstreamCalls.filter(call => call.url.endsWith('/page')).length, 1);
+  const completed = states.get('C').sqlite.prepare('SELECT * FROM messages ORDER BY seq').all();
+  assert.equal(completed.at(-1).content, '确认删除后自动联网完成的回答');
+  assert.equal(completed.filter(row => row.role === 'user').length, 1);
+  assert.equal(completed.filter(row => row.role === 'tool').length, 3);
+  assert.ok(!completed.some(row => row.content.includes('[用户确认操作]')));
+  assert.ok(afterApproval.events.some(event => event.type === 'delta'));
+  assert.ok(states.get('C').broadcasts.some(event => event.type === 'delta'));
+  assert.ok(!states.get('C').broadcasts.some(event => event.type === 'approvals' && event.approvals.some(item => item.name !== 'workspace_delete')));
+  mockUpstream(success);
+  assert.equal((await (await request('C/message', 'POST', { text: '下一轮使用新模型' })).json()).ok, true);
+  assert.equal(upstreamCalls.at(-1).body.model, 'upstream-a');
+  console.log('  ✓ 删除仍需确认，联网自动完成；授权不重放、结果正确配对、暂停期间模型固定');
+
   for (const { sqlite } of states.values()) sqlite.close();
   db.close();
 }

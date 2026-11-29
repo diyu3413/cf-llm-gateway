@@ -162,7 +162,7 @@ try {
     let now = Date.now(), requests = 0, sent = [];
     try {
       Date.now = () => now;
-      globalThis.fetch = async (url,opts) => { sent.push([url, opts.headers]); requests++; return requests === 1 ? Response.json(registryFixture,{headers:{etag:'"v1"'}}) : requests === 2 ? new Response(null,{status:304}) : Response.json({error:'bad'}); };
+      globalThis.fetch = async (url,opts) => { assert.equal(opts.redirect, 'manual'); sent.push([url, opts.headers]); requests++; return requests === 1 ? Response.json(registryFixture,{headers:{etag:'"v1"'}}) : requests === 2 ? new Response(null,{status:304}) : Response.json({error:'bad'}); };
       const first = await reader(); assert.equal((await reader()).index, first.index); assert.equal(requests,1);
       now += 7*3600000; assert.equal((await reader()).index,first.index); assert.equal(requests,2);
       now += 7*3600000; assert.equal((await reader()).updatedAt, now - 7*3600000); assert.equal((await reader()).index,first.index); assert.equal(requests,3);
@@ -240,7 +240,7 @@ try {
     const { AgentSession } = await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
     const database = new DatabaseSync(':memory:'), storage = new Map();
     const state = { id: { name: 'context-session' }, getWebSockets: () => [], storage: { sql: { exec(sql, ...args) { const statement = database.prepare(sql); return { toArray() { if (statement.columns().length) return statement.all(...args); statement.run(...args); return []; } }; } },
-      async get(k) { return storage.get(k); }, async put(k, v) { storage.set(k, v); } } };
+      async get(k) { return storage.get(k); }, async put(k, v) { storage.set(k, v); }, async delete(k) { storage.delete(k); }, async deleteAlarm() {}, async setAlarm() {} } };
     // sql writes in the actual DO happen immediately, not on toArray().
     state.storage.sql.exec = (sql, ...args) => { const statement = database.prepare(sql); if (statement.columns().length) return { toArray: () => statement.all(...args) }; statement.run(...args); return { toArray: () => [] }; };
     const settingsDb = { prepare(sql) { return { async all() { return { results: [] }; }, bind() { return { async run() {} }; } }; } };

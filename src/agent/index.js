@@ -55,6 +55,15 @@ async function route(request, env, ctx, opts = {}) {
   path = path.replace(/\/+$/, '') || '/';
   const method = request.method;
 
+  // Cookies alone are not consent: reject cross-origin mutations and WS handshakes.
+  // Requests without browser Origin metadata remain usable by authenticated scripts.
+  if ((path.startsWith('/api/') && !['GET', 'HEAD', 'OPTIONS'].includes(method)) || path === '/ws') {
+    const origin = request.headers.get('Origin');
+    if ((origin && origin !== url.origin) || request.headers.get('Sec-Fetch-Site') === 'cross-site') {
+      return apiError(403, '此操作只接受本站请求。');
+    }
+  }
+
   if (method === 'OPTIONS') return new Response(null, { status: 204 });
 
   if (path === '/healthz') return jsonResponse({ ok: true, ts: Date.now() });

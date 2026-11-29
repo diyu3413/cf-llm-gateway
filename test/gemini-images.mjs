@@ -80,7 +80,7 @@ try {
       assert.equal(init.method, 'POST');
       if (url.host === 'other-vision.invalid') return Response.json({ choices: [{  message: { role: 'assistant', content: 'compatibility vision' }, finish_reason: 'stop' }] });
       assert.equal(url.origin, 'https://generativelanguage.googleapis.com', 'Gemini must not fetch a remote image or invoke OCR');
-      assert.equal(init.redirect, 'error');
+      assert.equal(init.redirect, 'manual');
       assert.equal(headers.get('x-goog-api-key'), fakeGoogleKey);
       assert.equal(headers.get('authorization'), null);
       const stream = url.pathname.endsWith(':streamGenerateContent');

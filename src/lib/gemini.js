@@ -257,7 +257,7 @@ export async function invokeGemini({ provider, model, path, body, signal, budget
     traffic?.record('http');
     const url = GEMINI_NATIVE_BASE + '/models/' + id + (body.stream ? ':streamGenerateContent?alt=sse' : ':generateContent');
     const raw = await fetch(url, { method: 'POST', headers: { ...geminiHeaders(provider, body.stream), 'Content-Type': 'application/json' },
-      body: encoded, signal: controller.signal, redirect: 'error' });
+      body: encoded, signal: controller.signal, redirect: 'manual' });
     clearTimeout(timer);
     if (signal?.aborted) {
       raw.body?.cancel().catch(() => {});
@@ -308,7 +308,7 @@ export async function discoverGeminiModels(provider, timeoutMs) {
     const url = new URL(GEMINI_NATIVE_BASE + '/models');
     url.searchParams.set('pageSize', '100');
     for (let page = 0; page < 10; page++) {
-      const raw = await fetch(url.toString(), { headers: geminiHeaders(provider), signal: controller.signal, redirect: 'error' });
+      const raw = await fetch(url.toString(), { headers: geminiHeaders(provider), signal: controller.signal, redirect: 'manual' });
       if (!raw.ok) {
         raw.body?.cancel().catch(() => {});
         return fail(raw.status, 'Gemini 模型目录返回 HTTP ' + raw.status + '。');

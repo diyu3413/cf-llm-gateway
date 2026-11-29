@@ -7,13 +7,14 @@
   "private": false,
   "scripts": {
     "build": "node build.mjs",
-    "test": "node build.mjs && node test/smoke.mjs && node test/anthropic.mjs && node test/gateway-routing.mjs && node test/embedding-routing.mjs && node test/capability-routing.mjs && node test/ui.mjs && node test/agent-embed.mjs && node test/vision-settings.mjs && node test/media-settings.mjs && node test/vision.mjs && node test/responses.mjs && node test/responses-client.mjs && node test/providers.mjs && node test/gemini-native.mjs && node test/gemini-tools.mjs && node test/gemini-images.mjs && node test/image-generation.mjs && node test/image-edits.mjs && node test/audio-transcription.mjs && node test/workers-ai.mjs && node test/workers-ai-admin.mjs && node test/security.mjs && node test/sync-agent.mjs && node test/upstream-usage.mjs && node test/usage-d1.mjs && node test/review-regressions.mjs && node test/context-window.mjs",
+    "test": "node build.mjs && node test/smoke.mjs && node test/anthropic.mjs && node test/gateway-routing.mjs && node test/embedding-routing.mjs && node test/capability-routing.mjs && node test/ui.mjs && node test/agent-embed.mjs && node test/redirect-policy.mjs && node test/vision-settings.mjs && node test/media-settings.mjs && node test/vision.mjs && node test/responses.mjs && node test/responses-client.mjs && node test/providers.mjs && node test/gemini-native.mjs && node test/gemini-tools.mjs && node test/gemini-images.mjs && node test/image-generation.mjs && node test/image-edits.mjs && node test/audio-transcription.mjs && node test/workers-ai.mjs && node test/workers-ai-admin.mjs && node test/security.mjs && node test/sync-agent.mjs && node test/upstream-usage.mjs && node test/usage-d1.mjs && node test/review-regressions.mjs && node test/context-window.mjs",
     "sync-agent": "node scripts/sync-agent.mjs",
     "sync-agent:check": "node scripts/sync-agent.mjs --check",
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
     "test:image-edits:runtime": "npm run test:media:runtime",
     "test:media:runtime": "node build.mjs && node test/image-edits-runtime.mjs",
+    "test:web:runtime": "node test/webtools-runtime.mjs",
     "test:browser": "node test/browser.mjs"
   },
   "devDependencies": {

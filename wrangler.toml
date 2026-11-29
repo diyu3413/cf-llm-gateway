@@ -28,7 +28,7 @@ binding = "AI"
 # KV 绑定的变量名必须叫 KV，代码里认的就是这个名字
 [[kv_namespaces]]
 binding = "KV"
-id = "在这里填你创建的 KV 命名空间 ID"
+id = "3688183dfb354b8a962c95e5bcc8148c" #此处填写KV ID
 
 # ---- D1（Agent 索引；也可在管理台显式选择用量 D1 后端）----
 # 用量优先识别可选 USAGE_DB，其次 DB；仅绑定 DB 不会改变旧 KV 统计后端。
@@ -36,12 +36,12 @@ id = "在这里填你创建的 KV 命名空间 ID"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "agent-web"
-database_id = "在这里填你创建的 D1 数据库 ID"
+database_name = "cf-llm-gateway" #此处填写D1数据库命名名称
+database_id = "d067a92a-c677-4c16-a3d8-71d2318ff7a1" #此处填写D1 ID
 
 [[r2_buckets]]
 binding = "WORKSPACE"
-bucket_name = "agent-workspace"
+bucket_name = "cf-llm-gateway" #在这填写r2存储的命名名称
 
 # 每个会话一个 DO 实例：消息历史、WebSocket、定时任务（alarm）都在里面。
 # 免费版要求 DO 必须是 SQLite 类，migrations 不能删。
@@ -64,8 +64,8 @@ enabled = true
 # [vars]
 # url = "www.bing.com"
 
-[limits]
+#[limits]
 # 外部请求硬上限 40；Agent 另有共享预算，实际上游 fallback / 参数兼容重试
 # 与联网工具都逐次计数，不能仅以工具轮数推算最坏子请求数。
 # Cloudflare 免费版外部子请求上限 50，内部存储请求另有平台限制。
-subrequests = 40
+#subrequests = 40

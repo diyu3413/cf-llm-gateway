@@ -49,7 +49,7 @@ try {
         return Response.json({ choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'compatibility reply' } }] });
       }
       assert.equal(url.origin, geminiOrigin);
-      assert.equal(settings.redirect, 'error');
+      assert.equal(settings.redirect, 'manual');
       assert.ok(!url.searchParams.has('key'));
       const headers = new Headers(settings.headers);
       assert.equal(headers.get('x-goog-api-key'), fakeUpstreamKey);
